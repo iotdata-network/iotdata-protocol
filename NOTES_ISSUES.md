@@ -375,3 +375,71 @@ in the acted ring's own reasoning intends that; it is what the thirty seconds is
 
 The choice turns on whether a deliberate re-send has to work, which is an operator question rather
 than a protocol one, and is why this is here rather than patched.
+
+---
+
+## I.5 A TLV's admissible length was never checked against what a packet can carry
+
+**Status: RESOLVED 2026-11-22**, the same day it was raised, by a static bound in the setter.
+Kept here rather than deleted because the reasoning explains why an error code that looked dead
+was not, and why the check is deliberately not the one it first appears to want.
+
+### What
+
+A TLV's length field is eight bits, so `iotdata_encode_tlv()` can never be handed more than 255
+and a comparison against `IOTDATA_TLV_LENGTH_MAX` is unreachable by construction. That is why
+`IOTDATA_ERR_TLV_LEN_HIGH` sat in the error enum raising nothing and read as dead weight.
+
+But 255 is not the bound that binds. What a packet can carry is the compiled maximum packet size
+less the header, the presence bytes and the TLV's own framing -- `IOTDATA_TLV_VALUE_MAX`, which
+comes to 246. A caller offering 247 was accepted and failed later as a buffer error that named
+nothing.
+
+### The evidence
+
+The constant already existed, and the whole system already sized its buffers by it: the node
+variant TLV, the runtime key-value buffer, the control payload, the TSA encoder. Only the library
+itself never checked.
+
+And a test had written the problem down and worked around it:
+
+```c
+/* header(4) + presence(3) + tlv_header(2) + data(255) = 264, exceeds pkt[256] */
+uint8_t big_pkt[512];
+```
+
+The sum was right. The conclusion -- that 255 is therefore not a legal length -- was never drawn;
+the buffer was enlarged instead so the oversized TLV would go through.
+
+### The answer, and why it is not the obvious one
+
+```c
+if (length > IOTDATA_TLV_VALUE_MAX)
+    return IOTDATA_ERR_TLV_LEN_HIGH;
+```
+
+One comparison, against a build constant. The tempting alternative -- check against the space
+ACTUALLY left in this frame -- was built first and then rejected, for two reasons:
+
+- it makes the same call answer differently depending on where it appears in a sequence, and
+  differently again between the ordered and deferred modes, because only one of them knows a real
+  write position when a TLV is offered;
+- it assumes the frame length is already decided, and it need not be. A caller may pack
+  everything, look at the total, and only then choose a frame -- offering the compiled maximum as
+  the buffer and transmitting `packed_bytes`. At the moment a TLV is offered there may be no frame
+  length to measure against.
+
+So the two questions are kept apart. **Can any packet carry this TLV** is a property of the TLV
+and the build, answered at the setter as `IOTDATA_ERR_TLV_LEN_HIGH`. **Does this packet fit this
+buffer** is a property of the whole packet, answered at `encode_end` as `IOTDATA_ERR_BUF_TOO_SMALL`.
+
+Three sibling codes that raised nothing and marked nothing were removed the same day:
+`TLV_UNMATCHED`, `TLV_KV_MISMATCH` and `TLV_VALUE_HIGH`, all describing validation of the KV
+payloads that was never written.
+
+### What is still open
+
+`IOTDATA_ERR_BUF_TOO_SMALL` reads "Buffer too small for minimum packet". For this case the packet
+is over a maximum rather than under a minimum, so the words mislead even though the code is
+right. The message is shared with the genuine below-minimum uses, so it wants rewording to cover
+both rather than a second code.
