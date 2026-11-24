@@ -239,7 +239,7 @@ The following principles guided the protocol design:
 
 [moved]
 
-### Default Variant: Weather Station
+### Built-in Variant: Weather Station
 
 [moved]
 
@@ -672,8 +672,8 @@ gateways/servers. It consists of:
 
 - `iotdata.h` — Public API, constants, and type definitions.
 - `iotdata.c` — Encoder, decoder, JSON, print, and dump.
-- `tests/test_default.c` — Test suite for the default variant.
-- `tests/test_custom.c` — Test suite for custom variant maps.
+- `tests/test_variant_weather_station.c` — Test suite for the built-in weather_station variant.
+- `tests/test_variant_custom.c` — Test suite for custom variant maps.
 - `tests/test_failures.c` — Test suite for failure modes.
 - `tests/test_version.c` — Test smoke evaluation for build versions.
 - `tests/test_example.c` — Test example for a periodic weather station.
@@ -711,7 +711,7 @@ pass, knowing the complete field set).
 
 ```c
 /* Example: encode a weather station packet */
-#define IOTDATA_VARIANT_MAPS_DEFAULT
+#define IOTDATA_VARIANT_MAPS_WEATHER_STATION
 #include "iotdata.h"
 
 iotdata_encoder_t enc;
@@ -734,13 +734,21 @@ iotdata_encode_end(&enc, &len);
 The library supports extensive compile-time configuration to minimise code size
 and memory usage on constrained targets.
 
-**Variant selection:**
+**Variant selection.** Exactly ONE of the three declarations below must be made:
+there is no default variant map, and `iotdata.c` refuses to compile without one of
+them -- an implicit map is a silent decision, and leaves a node answering VARIANT
+with a map no build ever chose.
 
-| Define                           | Effect                                  |
-| -------------------------------- | --------------------------------------- |
-| `IOTDATA_VARIANT_MAPS_DEFAULT`   | Enable built-in weather station variant |
-| `IOTDATA_VARIANT_MAPS=<sym>`     | Use custom variant map array            |
-| `IOTDATA_VARIANT_MAPS_COUNT=<n>` | Number of entries in custom map         |
+| Define                                 | Effect                                        |
+| -------------------------------------- | --------------------------------------------- |
+| `IOTDATA_VARIANT_MAPS=<sym>` **and** `IOTDATA_VARIANT_MAPS_COUNT=<n>` | Use an external variant map array of n entries |
+| `IOTDATA_VARIANT_MAPS_WEATHER_STATION` | Compile in the built-in weather station variant |
+| `IOTDATA_VARIANT_MAPS_NOT_INSTALLED`   | No variant maps at all: a TLV-only node       |
+
+A TLV-only node encodes a header, one empty presence byte and its TLVs, and
+`iotdata_get_variant()` always returns NULL. It refuses to decode a frame that
+carries data fields: with no map their widths, and so the offset at which the TLVs
+begin, are unknowable.
 
 **Field support compilation:**
 
@@ -773,10 +781,10 @@ and memory usage on constrained targets.
 | `IOTDATA_ENABLE_TLV`            | Compile TLV fields                             |
 
 When `IOTDATA_ENABLE_SELECTIVE` is defined, only the element types with their
-corresponding `IOTDATA_ENABLE_xxx` defined will be compiled. When
-`IOTDATA_VARIANT_MAPS_DEFAULT` is defined (without `IOTDATA_ENABLE_SELECTIVE`),
-all elements used by the default weather station variant are automatically
-enabled. When neither is defined, all elements are compiled.
+corresponding `IOTDATA_ENABLE_xxx` defined will be compiled.
+`IOTDATA_VARIANT_MAPS_WEATHER_STATION` additionally enables every element its map
+names, selective or not. When `IOTDATA_ENABLE_SELECTIVE` is absent, all elements
+are compiled.
 
 In particular, avoidance of the TLV element will save considerable footprint.
 
@@ -867,7 +875,7 @@ is less than 1KB on the embedded target.
 
 ```text
 --- Full library ---
-gcc -Wall -Wextra -Wpedantic -Werror -Wcast-align -Wcast-qual -Wstrict-prototypes -Wold-style-definition -Wcast-align -Wcast-qual -Wconversion -Wfloat-equal -Wformat=2 -Wformat-security -Winit-self -Wjump-misses-init -Wlogical-op -Wmissing-include-dirs -Wnested-externs -Wpointer-arith -Wredundant-decls -Wshadow -Wstrict-overflow=2 -Wswitch-default -Wundef -Wunreachable-code -Wunused -Wwrite-strings  -O6 -DIOTDATA_VARIANT_MAPS_DEFAULT -c iotdata.c -o iotdata_full.o
+gcc -Wall -Wextra -Wpedantic -Werror -Wcast-align -Wcast-qual -Wstrict-prototypes -Wold-style-definition -Wcast-align -Wcast-qual -Wconversion -Wfloat-equal -Wformat=2 -Wformat-security -Winit-self -Wjump-misses-init -Wlogical-op -Wmissing-include-dirs -Wnested-externs -Wpointer-arith -Wredundant-decls -Wshadow -Wstrict-overflow=2 -Wswitch-default -Wundef -Wunreachable-code -Wunused -Wwrite-strings  -O6 -DIOTDATA_VARIANT_MAPS_WEATHER_STATION -c iotdata.c -o iotdata_full.o
    text    data     bss     dec     hex filename
   85866    2112    4096   92074   167aa iotdata_full.o
 --- Minimal encoder (battery + environment, integer-only) ---
@@ -888,7 +896,7 @@ Minimal object size:
 
 ```text
 --- Full library ---
-gcc -Wall -Wextra -Wpedantic -Werror -Wcast-align -Wcast-qual -Wstrict-prototypes -Wold-style-definition -Wcast-align -Wcast-qual -Wconversion -Wfloat-equal -Wformat=2 -Wformat-security -Winit-self -Wjump-misses-init -Wlogical-op -Wmissing-include-dirs -Wnested-externs -Wpointer-arith -Wredundant-decls -Wshadow -Wstrict-overflow=2 -Wswitch-default -Wundef -Wunreachable-code -Wunused -Wwrite-strings  -Os -DIOTDATA_VARIANT_MAPS_DEFAULT -c iotdata.c -o iotdata_full.o
+gcc -Wall -Wextra -Wpedantic -Werror -Wcast-align -Wcast-qual -Wstrict-prototypes -Wold-style-definition -Wcast-align -Wcast-qual -Wconversion -Wfloat-equal -Wformat=2 -Wformat-security -Winit-self -Wjump-misses-init -Wlogical-op -Wmissing-include-dirs -Wnested-externs -Wpointer-arith -Wredundant-decls -Wshadow -Wstrict-overflow=2 -Wswitch-default -Wundef -Wunreachable-code -Wunused -Wwrite-strings  -Os -DIOTDATA_VARIANT_MAPS_WEATHER_STATION -c iotdata.c -o iotdata_full.o
    text    data     bss     dec     hex filename
   29603    2112    4096   35811    8be3 iotdata_full.o
 --- Minimal encoder (battery + environment, integer-only) ---

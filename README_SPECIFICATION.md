@@ -320,12 +320,14 @@ The `fields[]` array is flat: entries 0-5 map to Presence Byte 0, entries 6-12
 to Presence Byte 1, entries 13-19 to Presence Byte 2, and so on. Unused trailing
 fields should have type `IOTDATA_FIELD_NONE`.
 
-### Default Variant: Weather Station
+### Built-in Variant: Weather Station
 
-The built-in default variant (variant 0) is a general-purpose weather station
-layout. It is enabled by defining `IOTDATA_VARIANT_MAPS_DEFAULT` at compile
-time. It is illustrative and not mandated for this use case: there are no
-standardised variants, as global interoperability is not a goal.
+The built-in variant (variant 0) is a general-purpose weather station layout,
+compiled in by defining `IOTDATA_VARIANT_MAPS_WEATHER_STATION`. It is NOT a
+default -- a build declares its variant maps explicitly and will not compile
+otherwise, and this is one of the three declarations it may make. It is
+illustrative and not mandated for this use case: there are no standardised
+variants, as global interoperability is not a goal.
 
 | Pres Byte | Field | Type              | Label       | Bits |
 | --------- | ----- | ----------------- | ----------- | ---- |
@@ -356,8 +358,9 @@ bundled vs individual field types.
 ### Custom Variant Maps
 
 Applications can define their own variant tables at compile time using the
-`IOTDATA_VARIANT_MAPS` and `IOTDATA_VARIANT_MAPS_COUNT` defines. This completely
-replaces the default variant table.
+`IOTDATA_VARIANT_MAPS` and `IOTDATA_VARIANT_MAPS_COUNT` defines. This is one of the
+three variant-map declarations and an alternative to the built-in weather station
+map, not a replacement for a default: there is no default table to replace.
 
 ```c
 /* Define custom variants */
@@ -2333,7 +2336,7 @@ The following example from the reference implementation test suite demonstrates
 encoding a full weather station telemetry packet:
 
 ```c
-#define IOTDATA_VARIANT_MAPS_DEFAULT
+#define IOTDATA_VARIANT_MAPS_WEATHER_STATION
 #include "iotdata.h"
 
 /* Encode a full weather station packet (variant 0) */
