@@ -801,3 +801,433 @@ request encodings untouched. Un-spending a type slot is not.
 - The chunk size is the parameter most likely to be revisited after testing. 16 bytes remains the
   alternative and changes nothing structural: only the bitmap size, the index ceiling and the
   chunks-per-block constant.
+
+## 15. Asking what a node has: STATUS carries VOLUME, CONTENT carries DETAIL
+
+DECIDED 2026-11-24 and BUILT by 2026-11-25, in the four steps below. It reversed a shape that was
+already built: the question "what do you know about content" was answered by a **13-byte row per
+object in STATUS** (`IOTDATA_NODE_STATUS_CONTENT_ENTRY`), unioning the store, the offers table and
+the in-flight insert. That was the right first answer and the wrong steady-state one, for one
+reason:
+
+**THERE CAN BE A LOT OF CONTENT.** A per-object table inside STATUS makes a node's health report
+grow with its disk, and STATUS's job is to be readable at a glance on a cadence. A listing on a
+cadence is not a status; it is a listing that arrives whether or not anyone asked.
+
+So the two questions separate, and each goes where it belongs:
+
+    STATUS   VOLUME, in a fixed number of bytes: how many objects, how many bytes, how many
+             complete and how many not, the average age, how many manifests, how much room is
+             left. A SYSTEM-CONTEXT view -- enough to understand the shape of what a node is
+             carrying, and to notice it filling up, without naming a single object.
+
+             AND PROGRESS, AGGREGATED: chunks held against chunks wanted, summed over every
+             object. That keeps the one thing the per-object table was actually watched for --
+             "is anything moving" -- answerable at this level, which is what lets the table go
+             without losing the instrument. Two numbers climbing together is a fleet making
+             progress; held static under a non-zero want is a fleet that has stalled, and neither
+             question needs an object named. The per-object version of the same question is
+             CONTENT's, for whoever has decided which object they care about.
+
+    CONTENT  DETAIL, and only when asked. Two scopes, and within each, everything or a selection:
+
+                 manifests   all of them, or one named id
+                 content     all of them, or a selection -- the SUPERSET, because a node can hold
+                             an object no manifest describes
+
+**THE STORE IS ABSTRACT; THE MANIFEST IS DESCRIPTIVE.** This is the line that decides what each
+scope's record carries, and it is why the manifest must NOT be the vehicle for store facts:
+
+    the store knows    an id, a size, how much is held, what state it is in, when it last moved.
+                       Nothing about what the bytes MEAN. It does not know a name.
+    the manifest knows a name, the exact on-air size, the gross hash, the signature stream, the
+                       encoding, an expiry. It is somebody's STATEMENT about an id.
+
+Returning a manifest to answer "what are you holding" conflates the two and lies by omission in
+both directions: an object held by cable has no manifest and would be invisible, while a manifest
+heard on the air describes an object that may not be here at all. The current STATUS row documents
+exactly those two cases (`chunks total` 0 for the first, nothing held for the second) -- which is
+the evidence that they are two different questions rather than one.
+
+**WHAT THE CONTENT RECORD GAINS BY NOT BEING A STATUS ROW:** bytes instead of chunks. The STATUS
+row carries `chunks_held` and `chunks_total` because thirteen bytes had to cover both tables, and a
+chunk count cannot recover an exact size -- the final chunk is short whenever the size is not a
+multiple of 32 (§4), so `chunks x 32` over-states by up to 31 bytes. A content record carries u24
+bytes, the same width and unit MANIFEST's `size` already uses, and the loss goes away. It also
+drops `expiry`, which was never the store's: an expiry is a property of an OFFER.
+
+**SEQUENCING, and it is the opposite of the obvious order.** STATUS's table is the only instrument
+that shows a transfer MOVING -- `chunks_held` climbing is the one number the content system tests
+and the bench both watch, and the row builder's own comment says so. So the table is removed LAST:
+
+    1  CONTENT answers `items` scope, for everything            DONE 2026-11-24
+    2  CONTENT answers `manifests` scope, for everything        DONE 2026-11-24
+    3  SELECTION: one id, or a chosen set, in either scope      DONE 2026-11-25
+    4  STATUS's per-object table becomes the volume summary     DONE 2026-11-25
+
+Removing it first would leave a window with no detail anywhere and blind the suites that watch a
+transfer.
+
+**WHAT STEP 1 BUILT, and the one thing it changed about the plan.** Sub-kind `0x3` INVENTORY, with
+the shared header doing both jobs no new field had to: the **tag is the SCOPE**, so a reader knows
+which question it is holding the answer to before parsing a byte, and the **id is the SELECTION** --
+`IOTDATA_CONTENT_INVENTORY_ALL` (0) for everything or one content-id for one. That needed no new
+mechanism at all, because §4 already makes `0x000xxx` unassignable, so 0 was never available to mean
+an object; it is the same property `SIG_NONE` relies on. **Which is why step 3's single-id case
+landed with step 1** rather than waiting: once the selection travels in the header there is nothing
+left to design for it. What step 3 owed was a chosen SET rather than one id, which is below.
+
+The entry is thirteen bytes, `id:u24 | state:u8 | flags:u8 | size:u24 | held:u24 | since_s:u16`,
+repeated until the value is exhausted so the count is derived and cannot disagree with the payload.
+Two flags: PERSISTENT, and DESCRIBED -- the single bit that says a manifest exists for this id,
+which is the only cross-reference between the two scopes and deliberately carries no manifest
+content. Eighteen entries fit a maximum-size value.
+
+The scope is an **ENUM, not a bitmask**: `ITEMS` is 0 so that NO SELECTION lands on it, since "what
+have you got" is the question with no qualifier and the items are the superset. A mask's 0 would
+have had to mean "both", and both cannot ride in one value when each scope is its own sub-kind.
+
+`manifests` is **REFUSED rather than answered empty** until step 2, and that distinction is the
+point: an empty items answer means "I hold nothing", which is a fact, while an empty manifests
+answer would mean "I offer nothing", which is a claim the code is in no position to make. The
+refusal leaves a trace in `stat_reports_failed` and tells the truth.
+
+**And the build seam changed to carry it** (`iotdata_node_build_fn`): a lone `uint8_t scope` cannot
+carry a u24 content-id, so the seam now takes `sel`/`sellen` -- verbatim the bytes a REQUEST carries
+after the subject, with the meaning belonging to the subject. That ended an adaptation already being
+done by hand, since SETTINGS' builder always took that pair and the dispatch synthesised a
+one-element list from the scope byte to feed it. It also means every subject can now be asked a
+narrowed question over the air, where before only STATUS could: the REQUEST decoder read one byte,
+for STATUS alone, and dropped the rest.
+
+
+**WHAT STEP 2 BUILT, and the decision it turned on.** The manifests scope answers, and the entry it
+repeats is **a complete MANIFEST value, nested whole** -- so this scope invents no record at all.
+The alternative was obvious and would have been the mistake this whole section exists to prevent: a
+flatter "manifest digest", a second encoding of the same facts, free to drift from the first, and
+one that could not carry the NAME at all, since a name is variable-length and the digest would have
+been fixed-width. A manifest value is already self-delimiting -- 21 fixed bytes then a
+NUL-terminated name, which is what the name was made NUL-terminated for -- so nested entries pack
+back-to-back and need no length, no count and no padding.
+
+So the two scopes have two entry shapes, and that is the asymmetry the tag was put in the header
+for: ITEMS repeats a fixed 13-byte record, MANIFESTS repeats whole manifest values, and a reader
+knows which before it parses a byte. The items arithmetic is named `_item_count` / `_item_capacity`
+for the same reason -- handed a manifests value, a length-only count answers confidently and
+wrongly.
+
+**NESTED, AND NOT N MANIFEST TLVs, which is what keeps a LISTING from being an ADVERTISEMENT.** §3
+has it that a manifest TLV *is* an offer: a node that hears one adopts it. Answering "what
+manifests have you got" with manifest TLVs would therefore turn one question into a burst of offers
+at every node in earshot -- the precise burst the advertise cadence refuses to make, one at a time,
+oldest first. Inside an INVENTORY value those same bytes are never dispatched as an offer, because
+the TLV's sub-kind is INVENTORY and the offers table never sees them. The format is shared; the
+meaning is not. (It was also the only shape available: a builder returns ONE TLV's value, by the
+seam's own contract.)
+
+Three things the listing builder deliberately does NOT do, each of them something `advertise()`
+does, and together they are the rest of that same distinction:
+
+    no generation bump    the generation counts ORIGINATIONS and has four bits. Sixteen and it
+                          wraps onto a value relays still remember, after which the offer is
+                          deduped away. Six listings must not spend six of them.
+    no restamp            `stated_ms` is when the offer was stated and `advertised_ms` when it last
+                          went out. A listing is neither, and touching either would move an expiry
+                          a holder is counting on, or silently reset the re-advertise floor.
+    no verify, no drop    advertise() checks the bytes still match the description and drops the row
+                          if they do not, because it is about to tell somebody to come and fetch
+                          them. A listing makes no such promise, and a row whose bytes were replaced
+                          under it is a fact worth reporting rather than one to delete mid-answer --
+                          the items scope shows the mismatch.
+
+**The expiry a listing reports is what is LEFT**, which is §13's form and the only one true of a
+snapshot -- and it reports what THIS node is honouring rather than what the advertiser claimed,
+since an arriving indefinite expiry is capped on the way in. 0 there means "expired, and the next
+tick will drop it", not the revocation it would mean in an advertisement; the nesting is what makes
+that re-use of the field safe, and a reader must not lift an entry out and hand it to an offers
+table. **No `local` flag**, because §4 puts the originating station in an id's top twelve bits, so
+"yours or heard" is `(id >> 12) == the station that sent the report` -- the same test the offers
+table applies to itself, and a field for it would be a second copy of what the id already says.
+
+**And two things had to be built for either scope to be READABLE AT ALL**, both of them holes step 1
+walked past:
+
+    the gateway could not render a CONTENT TLV. It is the one system TLV that is not a kvr, and the
+    generic renderer walked its packed positional bytes as key/length/value triples and published
+    whatever that invented. Nothing had noticed because nothing had ever built a CONTENT report.
+    One renderer now serves an advertisement and every nested listing entry, because they are the
+    same bytes -- and the CRC-64 goes out as a hex STRING, since a JSON double makes a hash
+    approximate and a hash a consumer cannot compare is worse than none.
+
+    the control tool could not ask. `cont` carried ARG_NONE, so the one tool the bench is driven
+    from could not request either scope -- including the items scope step 1 had already built. It
+    now takes `[items|manifests] [id]`, and the scope byte travels even when it is ZERO if an id
+    follows it, because the id's meaning is its POSITION: dropping a leading zero slides the id a
+    byte left and the node reads the first third of it as a scope. (`cont manifests` is not
+    `content manifests`, which prints to the node's own console and is therefore readable only by
+    somebody standing at it. That local-only stand-in was H2's whole complaint.)
+
+**WHAT STEP 3 BUILT, and the one decision in it.** A selection may now name SEVERAL ids:
+`[scope][id:u24]*`, repeated with no count and no separator, so the length says how many and the
+one arithmetic that could disagree with the payload does not exist. The ids are a set -- the order
+somebody typed them in is not information about them, a repeat costs three bytes and changes no
+answer, and naming none of them is still the unqualified question.
+
+**THE DECISION IS WHAT THE ANSWER'S HEADER SAYS, because three bytes cannot name two objects.** The
+header id has three readings now, and the third is the new one:
+
+    INVENTORY_ALL (0)  everything in this scope
+    a content-id       one object, named -- AND A SET OF ONE IS THIS CASE, because three bytes can
+                       name it and naming it is strictly better than saying "a set". Nothing on the
+                       wire changed for the question step 1 already answered.
+    INVENTORY_SET      two or more, as asked for. It names none of them, and does not have to: the
+                       entries are the list, and the asker knows what it asked.
+
+**WITHOUT THAT THIRD READING A NARROWED ANSWER WOULD HAVE TO TRAVEL AS `ALL`**, and anything
+keeping "this is what that node holds" -- a gateway's last-known table, a relay's view of a peer --
+would record a selection as a complete picture, which is the one direction of wrongness that does
+not announce itself. So the sentinel is what makes a set answer safe to publish at all, and it is
+free: §4 leaves station `0x000` AND station `0xFFF` (which is BROADCAST) unassignable, so
+`0xFFFFFF` belongs to no node. It is the TOP end rather than `0x000001` because `0x000xxx` is
+already spoken for locally -- that is the scratch namespace an insert stages into.
+
+**AN ID THAT IS NOT HERE IS SIMPLY ABSENT FROM THE ANSWER**, which is the vocabulary the
+unqualified question already uses: an object not listed is an object not held. A record saying
+"nothing" was the alternative and it cannot be written in the manifests scope at all -- an absent
+manifest has no name, no size and no hash to carry -- so the two scopes would have had to answer a
+set differently, which is exactly the asymmetry the shared header exists to avoid.
+
+**EVERYTHING ELSE IS THE SAME MACHINERY, which was the point of doing this third.** The gather, the
+id order, the cursor, both entry shapes and both packers are untouched: the selection sits ABOVE
+the entry shape, so a set needed nothing new in either scope. The one consequence worth naming is
+that the page order is the GATHER's and not the asker's -- the cursor is a position in a sorted
+gather, which is what lets a set page at all, and every page of a set carries the SET header
+because every page answers the same question.
+
+**AND THE SELECTION IS NOW READ IN ONE PLACE.** It used to arrive at the builder as a (scope, one
+id) pair, which meant the gateway's node layer and the relay's each picked the id out of the byte
+string before calling -- two readers of a grammar, with a third to come. The builder takes the
+bytes verbatim now and the library owns the accessors (`_select_scope` / `_count` / `_has` /
+`_header`), so the header a page carries and the filter its entries pass through are decided by the
+same code and cannot disagree.
+
+**WHAT THE TOOLS TOOK.** `cont [items|manifests] [id ...]` at a console, one word per id; a JSON
+array for the request form (`"content":["1a2b3c","4d5e6f"]`), which is the spelling `target`
+already has -- one object must not have to be written as a list of one. Naming more than fit is
+REFUSED and never truncated, through both media, because a selection cut down to size would be
+answered in full and the answer would describe a question nobody asked. The control tool also now
+CHECKS the scope word, which no other scope is checked for: everywhere else a word it does not know
+is the node's to reject and the cost of being wrong is an error coming back, but here `cont 1a2b3c`
+would travel as the scope "1a2b3c" -- read by the node as the default scope with no id -- and a
+node's whole inventory would come back as the answer about one object.
+
+
+**WHAT STEP 4 BUILT, and the shape decision in it.** The 13-byte row per object is gone and STATUS
+carries nine SCALARS instead -- objects, complete, manifests, bytes held, chunks held, chunks
+wanted, average idle seconds, free space, persistent -- 42 bytes in all, naming no object. Keys
+`0x11..0x19`; `0x0D` and `0x0E` are RETIRED and left unassigned, because a node that has not been
+reflashed still sends them and a capture must decode as the thing it was.
+
+**ONE KEY PER FACT, not one key carrying a record, and that is the decision.** The old table HAD to
+be a record: a row repeats, so one key had to carry all of it. A summary does not repeat, so the
+kvr does the job it exists for -- and the job that matters here is that **these numbers will grow**.
+The transfer half will want active transfers, retries, failures, bytes moved since boot; as keys,
+each is an addition an old reader skips, where a packed record is a layout two builds can disagree
+about. A record would also have put nine facts behind one key, against this header's own rule that
+a key names a field.
+
+**CONTENT IS NOW A STATUS GROUP, LIKE THE MESH'S, AND IT IS IN THE DEFAULT SET.** That is what the
+table could never have been: a fixed handful of numbers is affordable on a cadence, and the
+aggregated progress pair is only an instrument if it arrives WITHOUT being asked for -- which is
+the whole of what step 4 had to preserve. `SCOPE_CONTENT` keeps its bit and keeps its meaning as a
+selector, so `stat content` is still "just those numbers", and a node with no content module omits
+the group entirely and pays nothing, exactly as a node in no mesh omits that one.
+
+**TWO UNITS, DELIBERATELY.** Volume is BYTES, because "is the disk filling up" is a question about
+bytes and §15's own record exists to stop a chunk count standing in for a size. Progress is CHUNKS,
+because it is read by WATCHING IT CLIMB rather than by arithmetic, and a chunk is what a transfer
+moves -- "16 of 30" is already in the unit RANGES and CHUNKS will speak. What is NOT there is a
+second spelling of anything: INCOMPLETE is objects minus complete, and the nominal total size is
+chunks-wanted in the transfer's own unit.
+
+**AND IT IS THE SUM OF THE ITEMS SCOPE, OBJECT FOR OBJECT.** The summary walks the same gather and
+calls the same `_inventory_of()` the listing does, so the aggregate a manager watches and the detail
+an operator asks for are the same numbers added up differently. The suite asserts it directly --
+parse every item out of an `items` answer, add them up, compare. The row this replaces was a SECOND
+OPINION and did differ: its total came strictly from the OFFER, so a file put here by cable reported
+a size of nothing, and `chunks_wanted` for a console insert in flight read as "0 of 0" -- which in
+aggregate would have hidden exactly the transfer somebody was watching.
+
+**THE MEAN IS THE RIGHT REDUCTION FOR IDLE**, because the question it answers is "has this store
+gone quiet": one object moving among twenty settled ones is not a busy store, and twenty stalled
+ones are not excused by one that is fresh. And `space_free_bytes` is the one field that is OMITTED
+rather than zeroed when a backend cannot answer, since "cannot say" and "nothing left" would
+otherwise read the same.
+
+**TWO THINGS CAME OUT WITH IT.** The lifecycle suite's mid-transfer observability moved over rather
+than being deleted -- it now watches `held` climb BOTH per object (the items scope) and in aggregate
+(the volume), which is the one property the move had to not break. And the platform runtime's own
+CONTENT builder, a stub since step 1, is wired: it had to be, because that layer's STATUS now
+reports the volume of what a node holds, and leaving the stub would have had one subject describing
+content that the subject whose job it is denied having. **So the SENSOR class answers `cont` now
+too** -- the app template drops the table seam entirely (content was the only table it ever had
+rows for) and installs the inventory and the summary instead.
+
+**ONE THING FOUND ON THE WAY.** `iotdata_node_status_scope_name()` truncates silently, and a
+16-byte buffer was enough right up until the default set gained a third word, at which point it
+began answering `node,mesh,conte`. The bound is now declared
+(`IOTDATA_NODE_STATUS_SCOPE_NAME_MAX`, the longest rendering, which is what `all` comes out as) and
+asserted against the formatter, so the next word added cannot do it again.
+
+**NOTED, NOT BUILT: a MANIFEST THAT IS NOT AN OFFER.** A sensor producing files may want to say
+they exist without OFFERING them -- "here is what I have made", not "come and get it". That is a
+manifest whose descriptive half is wanted and whose availability half is not, and it probably has
+**no expiry** at all, because an expiry is what an offer needs in order to lapse. It touches the
+offers table's meaning (`_is_ours`, re-origination, the advertise cadence) and §3's claim that a
+manifest IS an advertisement, so it is recorded here and deliberately left alone. The scopes above
+now exist to carry it -- which was the stated precondition -- so what is left is the offers table's
+own question, not a missing place to put the answer.
+
+---
+
+## 16. What the TRANSFER step owes two mechanisms that now exist
+
+Two things landed around the edges of content on 2026-11-25 and are deliberately inert. Both are
+things a transfer must consult, so they are written down here rather than left as comments in the
+headers that hold them -- and both exist to stop a sleepy node paying for content it was never
+going to take.
+
+### 16.1 A RECEIVE window states what it is FOR, and nothing screens by it yet
+
+`IOTDATA_NODE_RECEIVE_KINDS` is a u16 bitmask over `IOTDATA_CONTENT_KIND_*` -- FIRMWARE, COREDUMP,
+SNAPSHOT, THUMBNAIL, four bits so sixteen kinds fit a u16 exactly -- carried in a node's own
+advertisement and stored per station in `iotdata_node_down_t`. A node states it from its RECEIVE
+rule's `specific`, so narrowing a window is a SETTINGS write over the air rather than a firmware
+change, and it is PER RULE: "firmware on the six-hourly window, thumbnails on every window" is two
+rules with two periods and two masks, which is the system-management lever the mask exists for.
+
+**It is an ADVISORY that saves airtime, not a barrier.** The receiving application decides what it
+does with what arrives, as it always did. What the mask buys is that a sender need not spend a
+window -- and the node's wake, and its battery -- offering something that was going to be refused.
+A holder that ignores it is wasteful, not wrong.
+
+Three things are needed to act on it, and none is built:
+
+1. **MANIFEST must state an object's KIND.** It cannot today: `encoding` is
+   `content-type:4 | compression:4` and says what the bytes are WRAPPED in -- binary, bsdiff,
+   tarball -- not what they are FOR. Without a kind on the offer there is nothing to match a mask
+   against, so this is the first thing the transfer step owes. Whether it is a new MANIFEST field or
+   a second nibble somewhere is open; a new field at the END of the value is free (§3's positional
+   tail), and that is the obvious shape.
+2. **THE SENDER WITHHOLDS.** Before a gateway or relay puts a MANIFEST or a CONTENT frame into a
+   station's window, it asks `iotdata_node_down_station_accepts_kind()` and keeps the frame for a
+   window that wants it. That accessor exists and has no caller.
+3. **THE RECEIVER SCREENS.** A node drops content outside its own mask on arrival. Belt and braces
+   to (2), because the mask is advisory and a sender may be older than the rule.
+
+### 16.2 An offer is advertised to a sleepy node for ever, and it should not be
+
+**Observed on the bench, 2026-11-25:** a duty-cycled sensor gets the same MANIFEST in every window
+it opens, for hours and then days. Every one of those is a wake, a decode, an offers-table apply
+that changes nothing, and a battery paying for it. The offer is not wrong and the cadence is not
+wrong -- §3's re-advertise floor is about how often an offer may be RE-STATED, which is a rule
+about the advertiser's own airtime, and it has nothing to say about how many times one particular
+node has already been told.
+
+**WHY IT REPEATS, which is not what it looks like.** The down table already refuses to hand the
+same broadcast frame to the same station twice inside `repeat_ms` (five days). What defeats that is
+that every re-advertisement is a NEW FRAME: the cadence re-originates, the generation bumps, the
+bytes differ, the hash differs, and the suppression has nothing to match. So the repeats are not a
+delivery fault -- they are the 12-hourly cadence doing exactly what it was told, for ever.
+
+**BUILT 2026-11-25: THE FLEET-WIDE HALF, at ORIGINATION.** `IOTDATA_NODE_CONTENT_READVERTISE_MAX`
+(default 8, 0 = for ever) caps how many times the cadence will state one offer. The count is a byte
+on the offers row -- `told` -- and `due()` skips a row that has reached it, so the node simply stops
+volunteering that offer. Three properties make it safe:
+
+- **GOING QUIET IS NOT A REVOCATION.** The row stands, the offer is still served to anybody who
+  asks, it still expires on its own clock, and nothing went on the air. No holder can tell, which is
+  why the cap needed no wire change, no flag and no new state anywhere else.
+- **AN OPERATOR ASKING IS THE RESET.** `content-advertise` calls
+  `iotdata_node_content_manifest_retell()` before it originates, so the run starts again and that
+  origination is the first of it. Re-DESCRIBING it resets too, without going through retell: a new
+  description is a new statement of a new thing.
+- **IT IS VOLATILE.** `told` is not in the sidecar -- which is a MANIFEST value and has nowhere to
+  put it -- so a restart says everything once more. That is the right default: the fleet may have
+  changed while the node was down, and a node that came back silent about everything it holds would
+  be worse than one that repeats itself once.
+
+`stat_toldEnough` counts the crossings, once each, so a fleet that has gone quiet is readable off a
+node rather than inferred from silence -- **except that nothing renders it yet.** None of the offers
+table's counters (`stat_tooSoon`, `stat_crowded`, `stat_stale`, `stat_foreign`, and now this one) is
+published anywhere: they are read by this suite and by nothing else. The manifests scope reports the
+ROWS, so an operator can see an offer still stands but not that this node has stopped volunteering
+it. That is the one observability gap the cap adds, and the natural home for it is the volume
+summary (§15 step 4) or the manifests scope's entry, whichever earns it first.
+
+**BUILT 2026-11-25: THE PER-STATION HALF, at DELIVERY.** A cap at origination is fleet-wide by
+construction, because an advertisement IS a broadcast (§3) -- that is how a node nobody knew was
+there hears one. The per-station dimension exists at DELIVERY, where one held frame is handed into
+each station's window separately, so that is where a per-station count belongs. Four parts:
+
+1. **A TOPIC ON THE FRAME.** The down table knows frames and hashes, not offers, and a hash changes
+   on every re-statement -- the very thing being counted. So an originator tags a frame with a
+   stable identity (`iotdata_node_down_offer_topic()`; for CONTENT the content id, derived by
+   `iotdata_node_down_topic_of()` from the TLV type and value, so no caller can forget).
+   **A REVOCATION CARRIES NO TOPIC**, deliberately: `EXPIRY_REVOKED` is "drop this, everybody" and
+   is the one message a cap must never swallow.
+2. **ONE RECORD, TWO LOOKUPS, and this is the part that bit.** "Have I given this station this
+   FRAME" is keyed by HASH and is about time; "how often have I told it about this THING" is keyed
+   by TOPIC and is about count. Keying both on the topic was the first shape and the suite caught it
+   immediately: one statement went out and the next four were refused as repeats, because the
+   record's DATE was recent even though its frame was gone. A frame is suppressed by its own hash or
+   by nothing.
+3. **SIXTEEN SENT SLOTS, up from four**, because a count must survive a campaign:
+   `READVERTISE_MAX x READVERTISE_S` is about four days, and in four days a station can be told
+   about every row in the offers table (eight) plus whatever else broadcasts. Eight slots would be
+   the offers table with no headroom; thirty-two buys headroom nothing uses, at 12 KB more on a
+   relay. **And the eviction rule matters more than the count** -- oldest-first alone would let a
+   fresh uncounted frame throw away a count still bounding a campaign, so the order of preference is
+   now: this topic's own record, an empty slot, a record past `repeat_ms`, a record with no count,
+   and only then the oldest.
+4. **A DEFAULT AND AN OVERRIDE**, as asked: `iotdata_node_down_set_told_max()` for the table (8 by
+   default) and `iotdata_node_down_set_station_told_max()` for one station, 0 meaning "use the
+   table's". The override is on the STATION row, not in `sent[]`, because a station row is evicted
+   only when the table runs out of stations where a sent record is evicted whenever sixteen topics
+   compete -- and policy does not belong in the shorter-lived of the two.
+
+**THE RESET IS THE SAME EVENT AS THE FLEET-WIDE ONE**, and it needs no new seam: the gateway's
+originate path reads `told <= 1` off the offers row -- advertise() has just counted this origination,
+so a 1 means the first of a run -- and calls `iotdata_node_down_topic_forget()`. That covers all
+three fresh starts: an operator asked (retell), the offer was described again (author), or it has
+never been stated.
+
+**AND ORIGINATION IS NOT WHAT REACHES A SLEEPY NODE, which is worth stating because getting it
+backwards makes the origination cap look far more dangerous than it is.** A duty-cycled node is not
+served by a fresh advertisement timed to its waking: it publishes a RECEIVE when it wakes, and the
+holder hands it a frame it has been HOLDING -- the window drives the delivery, not the cadence. A
+broadcast is kept for `TTL_BCAST` (a week by default), and the 12-hour re-advertise cadence exists
+precisely to keep a fresh one in that table, which is the constraint already written beside
+`READVERTISE_S`: it has to be well shorter than the slot expiry "or a late joiner never hears it".
+
+So the discoverability horizon is **the last origination plus a week**, not the campaign: with
+`READVERTISE_MAX` 8 at twelve hours the originations span four days and the last frame stays
+deliverable for seven more, so a node waking any time in roughly the first eleven days is served.
+Only past that is there nothing held to hand over, and then a retrigger is the way back -- which is
+the designed behaviour rather than a gap.
+
+**WHICH CHANGES WHAT `READVERTISE_MAX` IS TRADING.** It is not trading a sleepy node's battery: the
+per-station cap does that now, properly, and a late joiner gets its own full allowance whenever it
+turns up. What the origination cap trades is AIRTIME against the length of that horizon -- one
+broadcast frame per offer per twelve hours, against how long the offer stays discoverable to a node
+nobody has heard from. Leaving the cadence running for ever (`0`) is now a defensible setting in a
+way it was not before the per-station half existed.
+
+**STILL OPEN: A FORWARDER CANNOT COUNT.** Only the ORIGINATOR tags topics today. A relay holding
+somebody else's advertisement could tag one just as easily -- it has the decoded frame in hand --
+but it has no way to know a campaign restarted: an operator retrigger and a cadence re-statement
+look identical on the air, both being a manifest with a bumped generation. A relay that counted
+would therefore eventually silence an offer for a node FOR EVER, with no way back. Fixing it means
+the wire saying "this is a fresh statement, forget what you were told" -- which is a protocol
+addition and wants deciding, not guessing. Until then a relay keeps its existing repeat suppression
+and nothing else, which is exactly what it did before.

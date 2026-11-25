@@ -443,3 +443,74 @@ payloads that was never written.
 is over a maximum rather than under a minimum, so the words mislead even though the code is
 right. The message is shared with the genuine below-minimum uses, so it wants rewording to cover
 both rather than a second code.
+
+---
+
+## I.6 The protocol/application line is drawn in CONTROL's number space, and nothing holds it
+
+Raised 2026-11-25, from the audit finding S2 in `iotdata-testing/doc/node-tlvs.md`. S2 itself --
+"a request is modelled as a command" -- is closed as INTENDED: one verb rather than two is the
+design. What it was hiding is this, which is a decision rather than a repair.
+
+### What
+
+`SETTINGS` is entirely the protocol's values and `CONFIG` is entirely the device's; the two are
+separate TLV types and nothing has to be told which is which. The CONTROL channel has no such
+split at the type level -- one TLV carries the protocol's verbs and the application's -- and it does
+not need one, because the line is already drawn in the NUMBER SPACE:
+
+    subjects   0x00..0x3F  the TLV types     0x40..0x7F  system, not types     0x80..0xFF  the app's
+    actions    0x00..0x7F  the subject's own                                   0x80..0xFF  the app's
+
+So "the protocol's verb" and "the application's verb" are distinguishable without a second type:
+a system subject or action is the former, a proprietary one the latter. The mechanism is there and
+has been since the subjects were widened past the TLV types.
+
+**What is not there is anything that HOLDS the line.** `IOTDATA_NODE_ACTION_DIAG_CART_ENABLE` is
+`DIAGNOSTICS/0x03` -- a system action number, declared in the protocol header, for a feature one
+application has: a relay switching power to a side Pi for an availability window. The protocol
+knows about a cart. By its own rule that verb belongs at 0x80 and up, declared by the application
+that has it.
+
+### The evidence
+
+- `iotdata_node.h` declares `ACTION_DIAG_CART_ENABLE` beside `BBOX_ENABLE`, `BBOX_CLEAR` and
+  `BBOX_DUMP`, which are the recorder's and genuinely protocol-level.
+- The relay's `app_control.h` handles it under `case IOTDATA_NODE_TLV_DIAGNOSTICS`, and the
+  gateway does not implement it at all -- which is the test: a verb no second implementation could
+  be expected to have is not a protocol verb.
+- Nothing refuses a system action number to an application. The app control seam takes
+  `(subject, action)` and asks the handler; a handler answering a system action it invented gets
+  the same "serviced" as one answering a real one.
+
+### Why nothing catches it
+
+The proprietary ranges are documented and unenforced, which is correct for the wire -- a node
+cannot know what another implementer's 0x80 means and must not reject it -- but it also means
+nothing anywhere notices an application verb sitting at 0x03. The control tool's `make check`
+compares VERB NAMES between its table and the node's; it says nothing about numbering, and could
+not, since both sides read the same header.
+
+### The options
+
+1. **Renumber: the application's verbs move to 0x80 and up.** No wire mechanism, no new type. The
+   protocol header stops declaring cart; the relay's own header declares `0x80` under DIAGNOSTICS,
+   or takes a proprietary SUBJECT of its own if the verb is not really about diagnostics. Costs a
+   firmware/tool flag day for one command that only the bench uses.
+2. **Keep it and say so**, treating the few application verbs the system ships with as part of the
+   protocol's own set because this implementation is the reference one. Honest, and it makes the
+   proprietary range decorative.
+3. **Split the channel by type** -- REQUEST for the protocol, CONTROL for the application -- which
+   is the move S2 considered and set aside: it changes the type rather than the numbering, costs a
+   wire change through every repo, and still needs a rule about which band an action sits in.
+
+The argument grammar and the ownership rule are written down in
+[NOTES_CONTROL](NOTES_CONTROL.md) §2 and §7; this is the decision that file defers.
+
+### What is still open
+
+Whether a proprietary SUBJECT or a proprietary ACTION is the right home for an application verb
+that is about a system subject. A cart window is arguably diagnostics; a cart is not. The two
+spellings differ in what a manager sees: a proprietary action under DIAGNOSTICS appears in that
+subject's inventory, where a proprietary subject appears as a subject the manager has never heard
+of, which is more honest and less discoverable.

@@ -2,8 +2,10 @@
 
 > Working note, 2026-09-26. Specifies the NODE protocol: the system TLV types, what each one is
 > for, how they are encoded, and the one operating structure they all share. Sits alongside
-> [NOTES_DOWNSTREAM](NOTES_DOWNSTREAM.md), which carries anything travelling down, and
-> [NOTES_CONTENT](NOTES_CONTENT.md), which specifies the CONTENT type in full.
+> [NOTES_DOWNSTREAM](NOTES_DOWNSTREAM.md), which carries anything travelling down,
+> [NOTES_CONTENT](NOTES_CONTENT.md), which specifies the CONTENT type in full, and
+> [NOTES_CONTROL](NOTES_CONTROL.md), which specifies the CONTROL channel's argument grammar --
+> every command's bytes -- which this file sketches in §3.4 and does not pin down.
 
 ---
 
@@ -370,8 +372,23 @@ advertisement (NOTES_DOWNSTREAM §4).
 | key | width | meaning |
 |---|---|---|
 | 0x00 `DURATION_S` | u16 | seconds the receiver stays on |
-| 0x01 `TYPES` | u32 | bitmask, bit N = "I accept TLV type N" |
+| 0x01 `TYPES` | u16 | bitmask, bit N = "I accept SYSTEM TLV type N" |
 | 0x02 `DELAY_S` | u32 | seconds until the window opens; absent = 0 = now |
+| 0x03 `KINDS` | u16 | bitmask, bit N = "I accept CONTENT KIND N" -- what the window is FOR |
+
+`TYPES` was documented here as u32 over the whole TLV space, which ends at 63, so types 32..63 had
+no bit: the field's width disagreed with the space it addressed. It is u16 over the SYSTEM set,
+which is the set worth narrowing a window to.
+
+**`KINDS` is the one with the system-management value** (2026-11-25), and it is a different question
+from `TYPES`: the finest a type mask can say about content is "CONTENT, or not", and a firmware
+image and a thumbnail are both CONTENT. A mask over CONTENT's own KIND vocabulary says "firmware on
+the six-hourly window, thumbnails on every window" -- two RECEIVE rules with two periods and two
+masks -- which is the sentence an operator actually wants. A node states it from its RECEIVE rule's
+`specific`, so narrowing a window is a SETTINGS write rather than a firmware change. It is an
+ADVISORY that saves airtime, not a barrier: the receiving application decides what it does with what
+arrives, and a holder that ignores the mask is wasteful rather than wrong. Sent, received and stored
+per station; what ACTS on it belongs with the transfer (NOTES_CONTENT §16.1).
 
 **Absence of DURATION_S means the system default**, 5 s, rather than "no window" -- a holder has
 to decide whether a frame fits before sending it and cannot do that against an unknown. There is no
@@ -401,6 +418,28 @@ until that instant and the frame is held instead of transmitted. The missing hal
 delivery still happens *on snoop* only, not *at the stated time*. Until that exists a delayed
 window costs a delivery rather than earning one, which is why `iotdata_node_receive_append()` states
 no delay of its own -- a node that wants to must pass one deliberately.
+
+**FUTURE IMPLEMENTATION, and deliberately not pending work** (decided 2026-11-25). The two halves
+are a producer and a holder, and they are worth different amounts:
+
+| | what it is | cost |
+|---|---|---|
+| the producer | let an application state a delay when a window is announced -- a parameter on the receive path | small |
+| the holder | act on an announced FUTURE window: hold the frame until that instant and wake to send it, rather than discarding it or sending immediately | the real work, and where the protocol value is |
+
+Neither is scheduled. The specification above stands and the code says so at both ends -- the key's
+own comment, `iotdata_node_receive_append()` where no producer states one, and
+`iotdata_node_down_window()` where the instant is recorded but no timer is armed -- so a node that
+wants to state a delay may, and the holder will hold rather than mis-deliver. What is left is the
+TRIGGER, and it is a design step of its own.
+
+**AND THE PRINCIPLE IT SETTLED IS WORTH KEEPING, because it decides where the next field like it
+goes: SETTINGS is top-down POLICY -- how often a window opens, how long it stays open, what it is
+for -- and what one particular FRAME announces is the application's.** There is no architectural
+reason for a manager to say "and open it this long after you have done something else"; only the
+node knows it is about to sleep until evening. So the delay stays out of SETTINGS entirely, where
+the window's LENGTH and the KINDS it is for are both rule fields. That is the same line drawn the
+other way, and it is why `KINDS` landed as a setting while this stays an announcement.
 
 **`DELAY_S` and SETTINGS `offset_m` are different quantities**, and were briefly the same word. The
 delay is a countdown from now: seconds, recomputed for every frame, read by whoever is holding one.
@@ -541,17 +580,25 @@ Everything that used to be a key of its own is now a `(subject, action)` pair:
 ```
 control(NODE,        reboot, [delay_s:u16])
 control(NODE,        reset, token, which)
-control(NODE,        set-station, station:u16)        -- MUST persist (§2b)
-control(<type>,      set-trigger, record:8)           -- MUST persist (§2b)
-control(<type>,      get-trigger)
+control(NODE,        rollback)
 control(DIAGNOSTICS, enable, category)
 control(DIAGNOSTICS, clear, [stamp:u32])
 control(DIAGNOSTICS, dump)
-control(MESH,        filters-update, [station:u16, action:u8] * N)
-control(MESH,        filters-clear, scope:u8)
-control(MESH,        peers-update | peers-clear | peers-dump)
-control(STATUS,      stations-dump)
+control(STATUS,      stations-dump | filters-dump)
+control(STATUS,      filters-update, [station:u16, action:u8] * N)
+control(STATUS,      filters-clear, scope:u8)
+control(MESH,        peers-update, [station:u16, action:u8] * N)
+control(MESH,        peers-clear | peers-dump)
+control(CONTENT,     ... see NOTES_CONTENT)
 ```
+
+**THE COMPLETE AND NORMATIVE LIST IS [NOTES_CONTROL](NOTES_CONTROL.md) §4.2**, with the argument
+bytes of each. The sketch above is a shape, and it has been wrong before: it carried
+`set-station`, `set-trigger` and `get-trigger` long after they stopped being commands. **Writing a
+value is not a verb** -- it belongs to a mutable TYPE, SETTINGS for the protocol's own values and
+CONFIG for the device's -- and those three became SETTINGS keys, taking the 0x00..0x0F "common"
+action band with them. The FILTERS verbs are also shown against MESH here and are STATUS's: those
+tables are reported inside STATUS, so mutating them is a verb about that subject.
 
 Note what the generic shape buys beyond tidiness: `DIAGNOSTICS_ENABLE` was a flat key with a
 one-byte value, so it could say *whether* to record but never *what*. As an action it takes
