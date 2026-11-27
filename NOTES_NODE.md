@@ -81,6 +81,7 @@ oddities at all.
 | 0x01 | VERSION | report, static | kvr | field | up |
 | 0x02 | VARIANT | report, static | kvr | **index** | up |
 | 0x03 | CONTROL | command + inventory | kvr | field = command | both |
+| 0x0A | REQUEST | question + inventory | kvr | field = request | both |
 | 0x04 | STATUS | report, dynamic | kvr | field (some repeated) | up |
 | 0x05 | CONFIG | report + **mutable** | kvr | field | both |
 | 0x06 | DIAGNOSTICS | report, bulk | kvr | field | up |
@@ -88,6 +89,10 @@ oddities at all.
 | 0x08 | DISCRIMINATOR | **modifier** | opaque | -- | both |
 | 0x09 | SETTINGS | report + **mutable** | kvr | field | both |
 | 0x3F | PARTIAL | **framing** | opaque | -- | both |
+
+(REQUEST is listed out of numeric order above, next to CONTROL, because that is where it belongs to
+a reader: the two were one type until 2026-11-27 and are the two halves of driving a node. It took
+0x0A because that is the next free system number, not because of where it sits in the list.)
 
 **PARTIAL is not a report and never was.** It is framing -- the same kind of thing as the TLV
 header's MORE bit -- and it shares a number space with VERSION and STATUS only by accident of where
@@ -158,14 +163,20 @@ What *happens* to the selected keys is the role's business, and only that part v
 That is what makes the protocol discoverable without documentation: point a manager at an unknown
 node, ask each type for everything, and it tells you what it has.
 
-### Two generic CONTROL keys carry it, and nothing is derived
+### The subject is the key, and nothing is derived
 
 The rule needs a wire form, and there is exactly one for every type:
 
 ```
-REQUEST   value:  [ subject:u8 ][ subject-specific selection ... ]
-CONTROL   value:  [ subject:u8 ][ action:u8 ][ subject-specific arguments ... ]
+REQUEST (0x0A)  key = SUBJECT  value:  [ subject-specific selection ... ]
+CONTROL (0x03)  key = SUBJECT  value:  [ action:u8 ][ subject-specific arguments ... ]
 ```
+
+**NEITHER TYPE DEFINES ANY KEYS OF ITS OWN**, which is the whole of it: every other kvr type has a
+key table, these two have the subject space. The shape got here in three steps, all in two days --
+two keys of one type (`REQUEST` 0x00 and `CONTROL` 0x01 of CONTROL), then one fixed key each of two
+types, then no key at all, because once REQUEST was its own type its fixed key said nothing the TLV
+type had not already said. A fixed key is not a discriminator; it is a constant. §2b1 has the rest.
 
 **A subject is a superset of a TLV type.** Most subjects are types, but setting a station id is
 about no type at all, and neither is blocking a station -- so the byte addresses a wider space:
@@ -200,17 +211,85 @@ And it gave the qualified request nowhere to live. Under the old scheme `VERSION
 value, so "tell me just your serial" was unsayable; the selection rule above was aspirational rather
 than encodable.
 
-So the CONTROL type has exactly **two keys**, and everything else is vocabulary. Rebooting is
-`control(NODE, reboot)` rather than a key of its own: three bytes instead of one, for a command sent
-once a year, in exchange for never accumulating flat keys again.
+So driving a node is exactly **two types and no keys of their own**, and everything else is
+vocabulary. Rebooting is `control(NODE, reboot)` rather than a key of its own: three bytes instead of
+one, for a command sent once a year, in exchange for never accumulating flat keys again.
 
-### Three types carry three different things
+**And the subject-as-key scheme closes the third fault above by numbering alone.** The kvr key field
+is a full byte that halves system/proprietary at 0x80, and so does the subject space -- so a vendor
+subject at 0x90 is a *proprietary key*, which an unknowing reader skips for exactly the right reason.
+The one thing the derived scheme could not express is now expressed by the numbering itself, and
+nothing was narrowed to buy it: 62 system subjects are still unspent.
 
-| type | carries | examples |
+### 2b1. And the two keys became two types, then became no keys at all (2026-11-27)
+
+A question and a command are not two halves of one thing. They are one half each of **two pairs**:
+
+| pair | whose | fixed? |
 |---|---|---|
-| **SETTINGS** | values that configure the **protocol** | station id, reporting schedule, receive schedule |
-| **CONFIG** | values that configure the **device** | sample interval, thresholds, calibration |
-| **CONTROL** | **verbs** | reboot, reset, dump, update a table |
+| **REQUEST + SETTINGS** | the **node platform's** | yes -- an application can neither alter nor extend either |
+| **CONTROL + CONFIG** | the **application's** | no -- the verbs and the rows are both the device's |
+
+CONFIG's system key half has been reserved and empty since it was designed, because the rows belong
+to the device. CONTROL's verbs belong to the device for exactly the same reason: the built-ins are a
+floor, and `iotdata_node_control_init()` is how a device adds its own. REQUEST has no such hook and
+never will -- *asking* is asking, whatever the device is -- and neither does SETTINGS, which is the
+protocol's own state. So "what the protocol does" and "what this device does" are two axes now,
+instead of CONTROL carrying both.
+
+**The line already existed.** It was CONTROL's two keys, and 2026-11-26's normalisation made them
+separately selectable (`ctrl request` / `ctrl control`), because an inventory's two halves are
+gathered from different places and a manager that wants one does not want the other. This is that
+line promoted from a key to a type, which is why the cost was mostly mechanical.
+
+**And promoting it left the key with nothing to say**, which is the second change of the same day
+and the one that settled the wire form. Each type then had exactly ONE key, always the same byte, in
+front of a value that began with the subject -- so the key was a constant and the subject was the
+only thing in the entry that selected anything. Making the subject the key costs nothing and buys
+two things: a byte per entry, and the narrowing below that a one-key type could not express.
+
+What follows from it:
+
+- **The inventory is two inventories.** `request(REQUEST)` is what you may ask this node for;
+  `request(CONTROL)` is what you may tell it to do. Neither carries the other's half. There is no
+  single answer to "what can I do with this node" any more, and there should not be: the two
+  questions have different audiences.
+- **The selection became a SUBJECT LIST**, and is the one real gain beyond the byte. While each
+  type had one fixed key, its selection had that key to narrow and nothing else -- the same answer
+  said twice -- so an inventory could only be asked wholesale. Now `requ version status` and
+  `ctrl mesh` are real questions, and "what verbs do you have for the mesh?" is sayable for the
+  first time. A subject the report has nothing for comes back EMPTY rather than whole or refused,
+  which is the seam's rule everywhere.
+- **`ctrl request` parses again, and means something else.** It was the question until the split,
+  then refused by name (`request` being REQUEST's key, not CONTROL's), and now parses once more
+  because `request` is a SUBJECT and every subject is a key of both inventories. It asks "what verbs
+  do you have for the REQUEST subject", whose honest answer is none -- so it answers empty. The
+  question an operator wants is still `requ`. Recorded because it reversed twice in two days.
+- **The inventory entry is a BARE SUBJECT.** "You may ask me for VERSION" is the subject as key with
+  no value at all. So an offer and an unqualified request are the same two bytes in opposite
+  directions, which is correct: the frame's direction is what tells them apart, and always was.
+- **One key space for both types, which is the cost.** The TLV type is now the only thing that tells
+  a question from a command. `stat scope=node` and `node-filters-dump` are byte-for-byte identical
+  entries -- subject STATUS, one byte of value, 0x01 -- because `STATUS_SCOPE_NODE` and
+  `ACTION_NODE_FILTERS_DUMP` are both 0x01. Under the fixed keys they differed in their first byte.
+  This was accepted deliberately: the discriminator belongs to the type, which is what the split was
+  for, and a stale decoder was never the worry (one built before the split does not know type 0x0A
+  and skips the whole TLV). What stands in for the redundancy is `subject_has_action()`, asked by the
+  CONTROL arm before it reads a value's first byte as a verb -- which refuses the subjects that bear
+  no verbs at all (`vers serial`, `sett station`) and cannot catch one that bears both.
+- **REQUEST is itself requestable**, like every other reportable type, so a REQUEST report can be
+  asked for and a reporting rule may name `request`.
+- **And a rule can now narrow an inventory**, because a rule's key window addresses the key space,
+  which is the subject space: base 0x40, mask 0b11 is `{NODE, MESH}`.
+
+### Four types carry four different things
+
+| type | carries | whose | examples |
+|---|---|---|---|
+| **SETTINGS** | values that configure the **protocol** | platform | station id, reporting schedule, receive schedule |
+| **REQUEST** | **questions** | platform | tell me your version; tell me just your serial |
+| **CONFIG** | values that configure the **device** | application | sample interval, thresholds, calibration |
+| **CONTROL** | **verbs** | application | reboot, reset, dump, update a table |
 
 The line between the first two is not "node protocol versus the rest" -- a station id is *base*
 protocol and still belongs in SETTINGS. What unites SETTINGS is that it configures **the protocol's
@@ -562,20 +641,21 @@ held in the registry, not restated per node -- which is the point of the ids bei
 > registry arrives; the values in it acquire meaning they do not have today. Implement against the
 > enum, and expect to swap the mapping, not the encoding.
 
-### 3.4 CONTROL (0x03) -- what this node can be told
+### 3.4 REQUEST (0x0A) and CONTROL (0x03) -- what this node can be asked, and told
 
-Commands, and the inventory of which commands exist. The key selection rule reads naturally here:
-an unqualified CONTROL request returns every command key the node accepts, and a qualified one
-actuates those commands.
+Questions and commands, and the inventory of each. The key selection rule reads naturally here: an
+unqualified CONTROL request returns every command the node accepts, and a qualified one actuates
+those commands; an unqualified REQUEST request returns every subject the node will answer for.
 
-The whole command set is **two keys** (§2b):
+Driving a node is **two types, each keyed by the SUBJECT** (§2b, §2b1):
 
-| key | command |
-|---|---|
-| 0x00 | `REQUEST` -- value: `[subject][selection...]` |
-| 0x01 | `CONTROL` -- value: `[subject][action][args...]` |
+| type | key | value |
+|---|---|---|
+| REQUEST 0x0A | the subject | `[selection...]`, empty for the unqualified ask |
+| CONTROL 0x03 | the subject | `[action][args...]` |
 
-Everything that used to be a key of its own is now a `(subject, action)` pair:
+Everything that used to be a key of its own is now a `(subject, action)` pair -- the subject in the
+kvr key, the action leading the value:
 
 ```
 control(NODE,        reboot, [delay_s:u16])
@@ -607,10 +687,13 @@ arguments, and the category comes for free.
 **A node MUST answer `REQUEST` for every type it emits.** That is the whole self-consistency rule,
 and it is now trivially true rather than a numbering coincidence.
 
-**The inventory answers "what can I be told".** `request(CONTROL)` returns the actions the node
-accepts, which under the generic scheme means a list of `(type, action)` pairs rather than a list of
-key flags. That is more informative than the old inventory: it says not only *that* a node takes
-diagnostics commands but *which*.
+**The inventories answer "what can I be asked" and "what can I be told".** `request(CONTROL)`
+returns the actions the node accepts, which under the generic scheme means a list of
+`(subject, action)` pairs rather than a list of key flags -- more informative than the old
+inventory, because it says not only *that* a node takes diagnostics commands but *which*.
+`request(REQUEST)` returns the subjects it will answer for. Each is a list of the messages you could
+actually send, in the encoding they would take on the wire, so neither needs a second format to
+describe the first.
 
 ### 3.5 STATUS (0x04) -- how this node is DOING
 
@@ -934,7 +1017,8 @@ convention this protocol already uses for `IOTDATA_SEQUENCE_DOWN` and `IOTDATA_S
 | RECEIVE | settled, except OFFSET | built; OFFSET is a key, its down-path behaviour is not |
 | VERSION | settled | built |
 | VARIANT | settled; field registry is interim | **built** |
-| CONTROL | redesigned around two generic keys | **built** |
+| CONTROL | redesigned around two generic keys, **split** into REQUEST + CONTROL, then **keyed by SUBJECT** with no keys of its own (§2b, §2b1) | **built** |
+| REQUEST | split out of CONTROL 2026-11-27 at 0x0A; keyed by SUBJECT the same day | **built** -- library, platform, both role layers, both media |
 | STATUS | settled | **built**, content table included |
 | CONFIG | settled; system range **emptied** and reserved | **built** -- framework, persistence, validators; entries defined on simulator and sensor, compiled-in but empty on gateway and relay |
 | DIAGNOSTICS | settled | built |

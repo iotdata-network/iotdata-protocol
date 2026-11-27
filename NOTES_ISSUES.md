@@ -448,6 +448,28 @@ both rather than a second code.
 
 ## I.6 The protocol/application line is drawn in CONTROL's number space, and nothing holds it
 
+> **PART RESOLVED 2026-11-27: option 3 was taken.** REQUEST is its own TLV (0x0A), so the line is
+> drawn at the TYPE level after all -- REQUEST + SETTINGS are the platform's fixed pair and
+> CONTROL + CONFIG the application's. See [NOTES_NODE](NOTES_NODE.md) §2b1. The cost was the wire
+> change through every repo that option 3 predicted, and it came in smaller than expected because
+> the values did not move: a REQUEST entry's bytes and key number are what they were, and only the
+> type around them changed.
+>
+> **AND THEN THE KEYS WENT, the same day.** Once REQUEST was its own type its fixed key was a
+> constant -- it said nothing the TLV type had not already said -- so the SUBJECT became the kvr key
+> and neither type defines keys of its own. That *did* move the values (each is a byte shorter), and
+> it is what makes an inventory narrowable per subject: `ctrl mesh`, `requ version status`. The
+> relevance here is that the line this issue is about is now drawn in TWO places that cannot
+> disagree -- the TLV type for the axis, and the key's own 0x80 split for the ownership of a subject
+> -- where before it was drawn in one number space that had to carry both.
+>
+> **WHAT IT DID NOT RESOLVE is the part option 3 warned about**: "still needs a rule about which
+> band an action sits in". `ACTION_DIAG_CART_ENABLE` is still `DIAGNOSTICS/0x03`, a system action
+> number declared in the protocol header for a feature one application has, and nothing still
+> refuses a system action number to an application. So the split settled WHERE THE AXES ARE and
+> left the numbering question below it open -- which is option 1 or 2 on its own merits, and the
+> "What is still open" note at the end of this entry stands unchanged.
+
 Raised 2026-11-25, from the audit finding S2 in `iotdata-testing/doc/node-tlvs.md`. S2 itself --
 "a request is modelled as a command" -- is closed as INTENDED: one verb rather than two is the
 design. What it was hiding is this, which is a decision rather than a repair.
