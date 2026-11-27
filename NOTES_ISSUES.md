@@ -190,7 +190,7 @@ whether or not it has a slot to roll back to, because it does implement the verb
 
 ### The evidence
 
-- `iotdata_node_control_pack()` packs the INVENTORY only. There is no counter, no last-command
+- `iotdata_node_control_encode()` packs the INVENTORY only. There is no counter, no last-command
   field, and no per-command status anywhere in the five reports.
 - The relay console gets the answer by snapshotting `stat_unknown` and `stat_refused` around
   `node_process_control` and seeing which moved. That trick works because the console is INSIDE the
