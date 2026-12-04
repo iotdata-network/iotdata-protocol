@@ -536,3 +536,341 @@ that is about a system subject. A cart window is arguably diagnostics; a cart is
 spellings differ in what a manager sees: a proprietary action under DIAGNOSTICS appears in that
 subject's inventory, where a proprietary subject appears as a subject the manager has never heard
 of, which is more honest and less discoverable.
+
+## I.7 A node states a receive window it does not keep, and a holder spends that promise
+
+**Status: OPEN.** Measured 2026-12-03/04 on the bench and by reading the template; moved here from
+`iotdata-testing/doc/node.md` findings 23, 26 and 27 when that document was cut back to the tests it
+owns. Four parts, one subject: what a RECEIVE report MEANS, and who may act on it.
+
+### What
+
+A sleeping node advertises when it will listen; a holder uses that to decide whether to send now,
+hold, or discard. Four things make the promise and the behaviour disagree.
+
+**(a) THE WINDOW IS A PASSENGER ON THE TRANSMIT CADENCE.** `elapsed_ms` only advances in whole
+transmit cycles (`iapp_cycle_elapsed(awake_ms + sleep_ms)`), and the sleep is computed from the
+transmit period alone -- `app_sleep__delay`: `TRANSMIT_PERIOD_S - awake_ms` -- so the window opens at
+the first cycle boundary at or after it is due, overshooting by up to a full period. But the delay a
+report STATES is the nominal one: `window_delay_s()` answers `(every_ms - elapsed_ms) / 1000`, which
+knows nothing about when the application will next be awake. At the shipped defaults -- transmit
+300s, window interval 6h, window 5s -- the believed window overlaps the real one about **1.7% of the
+time**.
+
+**(b) AND THE HOLDER ACTS ON THE BELIEF BY DISCARDING.** `iotdata_node_down_window()` sets
+`st->window_at_ms = now_ms + delay_s * 1000`, so a report heard hours earlier fixes an instant in
+the future; then `down_offer_topic()` does
+
+```c
+else if (remaining > 0u && iotdata_node_receive_fits_ms(len, bps, remaining))
+    keep = false;   /* its window is open and the rebroadcast fits inside it */
+```
+
+so a command arriving while the gateway BELIEVES the window is open is transmitted once and not held
+at all. The node is mid-sleep, up to five minutes short of its real window, and there is no second
+copy anywhere. Compounded by I.8, a retry of the same command is a DUP. **A command lost by
+arithmetic, with every counter reading zero.**
+
+**(c) THE CADENCE SURVIVES A DEEP SLEEP ONLY BECAUSE THE APPLICATION PUT THE NODE IN RTC MEMORY.**
+The window itself never spans a sleep -- it opens, polls and closes inside one wake -- so nothing
+needs persisting there. What must survive is `elapsed_ms` and `window_pending`, and they do only
+because `_iapp_operating` is `RTC_NOINIT_ATTR` and holds the node BY VALUE.
+`iotdata_node_runtime.h` states this as a fact about callers, not a requirement it enforces. An
+application that deep sleeps with the node in `.bss` gets `elapsed_ms = 0` on every wake, so
+`window_pending` never becomes true: it never opens a window and never advertises one. It reports
+normally, answers everything it is awake for, and is simply unreachable -- no error, no log, nothing
+to grep for. A cold boot restarts the cadence by design, so a power-cycled sensor at the shipped
+default is out of reach for **six hours** while looking perfectly healthy.
+
+**(d) AND AN ALWAYS-ON LAYER REPORTS A DUTY-CYCLE WINDOW IT NEVER KEEPS.** The platform's rule is
+explicit -- `iotdata_node_build_receive()` states `receive_always ? 0 : window_s` and omits a zero,
+because "unstated" and "a window too short to use" must never look alike. **The relay does not use
+that builder**: it has its own (`relay_node.h`), which reads
+`iotdata_node_settings_window_s(st->settings)` unconditionally and has no `receive_always` to
+consult (see I.10). So it reports the 30s window scope that happens to sit in its RECEIVE rule. A
+manager reading `duration-s: 30` from the relay concludes it is duty-cycled and may wait for a
+window that never opens.
+
+### Why nothing catches it
+
+The bench cannot see any of it. Here the transmit period EQUALS the window interval (60s) with a 30s
+window, so the nominal and real openings coincide to within one awake time and every delivery is
+advert-triggered (`57D is listening -> delivering`), which is the path that works. In the field the
+two differ by orders of magnitude. Nothing exercises the deep-sleep path either: both bench sensors
+are flashed `NO_SLEEP_DEEP=1`, and the unit groups all run in one process. And (d) has never hurt
+because the relay never calls `receive_append`, so no advert carries that window -- the 30 exists
+only in an answer to a question.
+
+### The options
+
+1. **THE SLEEP HONOURS THE WINDOW** -- `sleep_ms = min(next transmit due, next window due)`, with a
+   window-only wake that listens without building a packet. The correct fix and the complex one: the
+   sleep hook has to consult the node layer, the wake path has to skip the sensor read and the packet
+   build, and a window-only wake sends nothing -- so the holder has only the previously stated delay
+   to go on, which is now accurate BY CONSTRUCTION, which is the point.
+   `iotdata_node_receive_announce()` already exists and is unused: an advert-only frame at the top of
+   such a window would make delivery advert-triggered again, for one short transmit per window.
+2. **THE NODE STATES A DELAY IT WILL KEEP** -- quantise the answer up to the next transmit boundary.
+   Cheap arithmetic, no extra wake, no power cost, and the promise becomes exact; the window just
+   opens later than it nominally should. It needs the node to know the application's cycle period,
+   which is a new downward coupling and would have to arrive as configuration (`cfg->cycle_period_s`)
+   rather than as a platform `#if`, per the seam rule.
+3. **AND REGARDLESS OF 1 AND 2: A CALCULATED BELIEF MUST NOT DISCARD THE ONLY COPY.** The hold table
+   does not record WHERE its window belief came from -- "I heard it say *I am listening now*" (an
+   advert, delay 0, heard this instant) and "I computed that it ought to be listening by now" (a
+   countdown from a report heard hours ago) are the same `window_at_ms`. Only the first is evidence.
+   Keeping the provenance and letting only an advert suppress the held copy is a two-line change,
+   costs one buffer, and turns *command lost* into *command delivered at the next advert*.
+4. **For (c):** put the cadence in the STATE BLOCK -- persistence rather than retention, which covers
+   the cold boot as well. `iotdata_node_runtime.h`'s own "NO PERSISTENCE YET" is waiting for this.
+5. **For (d):** give the relay layer an `always listening` flag of its own and honour the platform
+   rule; or stop seeding a window scope into an always-on node's RECEIVE rule; or accept that the
+   report means "my configured window scope" rather than "my window" and say so here.
+
+## I.8 No originator has ever written a DISCRIMINATOR, so an operator cannot retry a command
+
+**Status: OPEN, and it wants deciding as one piece with the second half below.** Traced 2026-12-03
+(doc/node.md findings 24 and 25). The protocol defines the remedy, the down table's whole design
+depends on it, and nothing that originates a command has ever used it.
+
+### What
+
+A down frame has no identity of its own -- its sequence is invariant -- so the dedup key is THE HASH
+OF THE WHOLE FRAME, and `iotdata_node_down.h` says why at length: *"THERE IS NO UNILATERAL RESEND
+... there is no acknowledgement anywhere on this path, so there is no 'lost' to detect and nothing a
+retry could be driven from. A command that misses is the ORIGINATOR's problem, and its remedy is a
+new frame -- which, being content-addressed, has to differ (see `IOTDATA_NODE_TLV_DISCRIMINATOR`)."*
+
+The design is sound and the gap is at the other end. `grep -rl TLV_DISCRIMINATOR` over the whole
+tree finds it in the library that DEFINES it, in the down-table comment that NAMES it as the remedy,
+and in three unit tests. **Not in the gateway. Not in the control tool.**
+
+### The evidence, and what it costs
+
+`ctrl node boot` to a sleeping sensor builds a frame whose content is fixed, so its hash is fixed.
+Then:
+
+* **A RELAY REFUSES TO FORWARD IT** -- correctly, honouring the verdict (`app_process.h:217`,
+  `if (iotdata_node_down_transmit(ev))`) -- for `IOTDATA_NODE_DOWN_TTL_MS_DEFAULT`, which is **a
+  day**. So a sensor reachable only THROUGH a relay cannot be retried at all with identical content.
+* **THE GATEWAY RE-TRANSMITS ANYWAY**, and that is the second half: it computes the verdict, logs
+  it, and transmits regardless --
+
+  ```c
+  const iotdata_node_down_ev_t ev = iotdata_node_down_offer_topic(...);
+  PRINTF_INFO("node: down -> %03X (%zu bytes, %s, %s)\n", ...);
+  ok = st->tx(buf, (int)len);            /* unconditional */
+  ```
+
+  `iotdata_node_down_transmit(ev)` exists for precisely this decision and has **no caller in the
+  gateway**. The relay is the counter-example and shows the intended shape.
+
+So the operator's experience is that a repeated command works sometimes, depending on topology,
+which is worse than either a clean yes or a clean no. The cost of the gateway's half is bounded --
+one unnecessary transmit, since every relay refuses to forward a frame it already holds -- but it is
+a contract not being kept, and **fixing it alone would make a repeated command silently do nothing,
+everywhere**, which is more honest and less useful.
+
+### The options
+
+The shape that makes both right: honour the verdict in the gateway, AND have an originator that is
+RE-sending add a DISCRIMINATOR TLV carrying anything that varies, so the frame is a new down by
+construction. It belongs in the control tool and in the gateway's own `ctrl` path, not anywhere near
+the hold table, which is behaving exactly as designed. It changes what an operator's repeated click
+means, from "no-op for a day" to "genuinely try again" -- almost certainly what they expect, but a
+behaviour change either way. See also I.3: with no acknowledgement on this path, a retry is all the
+operator has.
+
+## I.9 No node has ever stated which TLV types it accepts, and the gate that reads it is dead
+
+**Status: OPEN** (doc/node.md finding 31, 2026-12-03). `IOTDATA_NODE_RECEIVE_TYPES` is a u16 bitmask
+in the RECEIVE advert -- *"bit N = I accept subject N"* -- and `iotdata_node_receive_build()` writes
+it only `if (types != 0)`. **Every producer in the tree passes 0**: `receive_append()` (the advert)
+and `build_receive()` (the report) both hard-code it. So `has_types` is false on every frame on the
+air, and `iotdata_node_receive_accepts()` -- the gate at `down.h:751` that decides whether a held
+frame is worth delivering -- returns true unconditionally, forever.
+
+The codec is fine and tested, and since 2026-12-04 so is the predicate (the mask, the unstated case,
+a stated zero, and the boundary at `TLV_TYPE_SYSTEM_MAX`). What is missing is a PRODUCER. It is
+harmless today, and that is exactly why it wants deciding rather than leaving: the gate defaults
+OPEN, so nothing is lost, but the moment a node states a narrower mask that predicate becomes the
+thing that decides every delivery to it.
+
+**The decision:** does a node ever narrow its types -- and if so, who sets the mask and how does an
+operator see it -- or should the key be retired alongside DISCRIMINATOR's question (I.8)? The same
+shape in a third place: a mechanism that reads as implemented, found by asking who WRITES the key
+rather than whether the key encodes.
+
+## I.10 A platform rule is not in force on the relay until somebody writes it there a second time
+
+**Status: OPEN -- a design question, not an edit** (doc/node.md finding 35). The relay is not an
+application on the platform; it is a LAYER over it. `relay_node.h` has its own `node_report_paged`
+-- its own builder dispatch, its own buffer pool, its own transmit -- and its own radio seam.
+
+**The evidence is three separate findings that are all this one fact:**
+
+| | |
+|---|---|
+| its own RECEIVE builder has no `receive_always`, so it reports a window it never keeps | I.7(d) |
+| it honours `down_transmit`'s verdict where the gateway does not | I.8, as an asymmetry nobody chose |
+| diagnostics records added to the platform's `node_report_paged` did not reach it at all | doc/node.md finding 35, instrumented twice for now |
+
+Nothing makes the two agree, and the same gap has produced a surprise four times in one week. The
+instrumentation is written in both places with a comment in each pointing at the other, which is the
+best that can be done without a seam.
+
+**The decision:** what shape of seam a layer cannot forget. The candidates are to make the platform's
+`report_paged` callable by a layer that substitutes only its transmit, or to make the platform assert
+at build time that a layer has provided each hook it is replacing -- both of which are real changes
+to how the relay is built.
+
+## I.11 A diagnostics dump writes to the store it is reading
+
+**Status: OPEN, needs deciding before anything dumps on a live site** (doc/node.md finding 40,
+measured 2026-12-04). Every frame of a dump records an ND BUILD and an ND TRANSMIT, and the relay's
+radio seam adds an FTX. **A pull is a WALK, not a drain** -- the records stay and the cursor advances
+until it catches the write head -- so whether a dump ENDS is arithmetic: records read per frame
+against records written per frame.
+
+Measured on the host: 40 records in, 7 frames out, 54 in the store afterwards -- two written per
+frame against seven or eight read. Measured on the bench with the filter OFF, which is the deployed
+default and the worst case: **54 read against 11 written, a margin of about 5:1** (better than the
+host, because a page on real hardware carried nine records rather than four). The system suite pins
+the margin at 2:1 so a regression fails a suite rather than a bench session.
+
+**What is not measured is a busy site.** On a live relay FRX records every frame it HEARS, so a site
+busy enough to put four or five frames in the air during each frame of a dump takes the margin to
+zero -- and then one `ctrl diag dump` answers with an unbounded stream of frames on a shared
+channel, which is the worst failure mode in the system.
+
+**AND THE MARGIN HAS NOW BEEN SEEN GONE, ONCE, on this bench** (2026-12-04): six dumps read roughly
+42 records while the store grew by 332, i.e. the dump was losing ground eight to one. The relay was
+in the degraded state of doc/node.md finding 47 at the time -- `inserted=3406 flushes=57` on a store
+of 5860 records, the filter OFF, and the node had stopped receiving -- so this measures a node under
+its own write load rather than a site under traffic. **It is still the first observation of a
+negative margin rather than an inference, and it is the deployed default that produced it.** The
+same six dumps on the same hardware with the store cleared read 48 against 7 written.
+
+**The options:** the bench mitigation is `diag filter exclude FRX` before a dump. The durable fix is
+to bound a dump to a SNAPSHOT of the write head taken when it starts, so a dump reads what was there
+when it was asked and nothing it caused -- which is also the right answer to the second half of the
+problem, a pool that EVICTS during a paged dump and leaves the cursor pointing into the middle of a
+record that no longer exists. Both halves, one fix. It needs the recorder to expose its write head
+(or a record budget) to the builder, which is a cross-repo API addition rather than an edit.
+
+## I.12 Does a flash-backed store recover the pool a panic left behind?
+
+**Status: OPEN, and the one with the most consequence** (doc/node.md finding 44, 2026-12-04;
+deliberately not answered blind).
+
+The staged pool is `RTC_NOINIT_ATTR` and the module promises in its own words that level 1 is *"RAM
+only -- an RTC_NOINIT ring: survives deep sleep and a watchdog or panic reset"*, with
+`blackbox_init()` ADOPTING a pool whose guard-band canaries are intact. Reading the code, that
+adoption is backend-agnostic: `init` runs the flash recovery first and then adds the surviving
+pool's records to the count either way.
+
+**But the measurement disagreed.** On the relay -- `persist=esp-flash` -- the count after a restart
+came back as only the records that had been FLUSHED, which is what first suggested the flash backend
+re-derives its state from flash and drops what the pool holds. Finding 43 was fixed on that reading
+(a shutdown handler now flushes on every restart path) and the symptom went away, which means the
+original question is still open and is now harder to see.
+
+**Why it matters:** `BLACKBOX_FLUSH_BATCH_TIME` is 60s, so up to a minute of records live only in the
+pool. If the pool is not recovered then on the node whose store is meant to be the durable one **a
+panic or a brownout loses up to 60 seconds of records -- including the records describing the
+panic**, which is the entire purpose of the subject. The shutdown handler does not help: nothing runs
+on a panic, by design.
+
+**What would settle it:** inducing a panic on a node with unflushed records and reading the count
+back. That needs a way to panic deliberately, which is a test-only firmware addition and therefore a
+decision in itself.
+
+**The options, and the first two are not exclusive:** write through on the records that matter (a
+CRITICAL or BROWNOUT_PRE write-through, a handful of writes per lifetime rather than per record);
+have the flash backend explicitly ADOPT a valid pool at init and prove it does (the magic word
+already says whether the pool is trustworthy); or accept the window and correct the module's
+documentation, which currently promises the opposite.
+
+## I.13 A station in a diagnostic record is decimal while everything else in the project is hex
+
+**Status: OPEN, a readability decision** (doc/node.md finding 45, 2026-12-04). A blackbox field is a
+plain integer, so the gateway appears in an FRX record as `1` and the relay as `3867` -- while the
+lab config, the protocol, every log line, every MQTT topic and every console report write `001` and
+`F1B`.
+
+It cost the DIAGNOSTICS system suite a false note on its first run: the assertion grepped for the hex
+station, found nothing, and reported "the frames recorded may be other traffic on the bench" while
+the gateway's own frame sat in the evidence file. **A human reading a dump by eye has the same
+problem and no test to catch it** -- `3867` and `F1B` do not look like the same node, and a reader
+comparing a dump against a gateway log converts every station by hand.
+
+The test converts now. The open question is whether the RECORD should: a hex renderer for a station
+field is a codec feature the module does not have, and adding one touches every record type that
+carries a station (`ND`, `FRX`, `FTX`) plus the JS reader. Worth deciding before anyone reads a dump
+in anger.
+
+## I.14 `blackbox_filter_clear()` turns filtering off as well as emptying the list
+
+**Status: OPEN** (doc/node.md finding 33, found 2026-12-03 by the first suite ever to drive the
+filter). `clear` is not "clear the list", it is "clear the filter":
+`h->filter.count = 0; h->filter.mode = BLACKBOX_FILTER_OFF`. So the obvious way to swap one filter
+for another records EVERYTHING:
+
+```c
+blackbox_filter_mode(&h, BLACKBOX_FILTER_INCLUDE);   /* only frames, please */
+blackbox_filter_clear(&h);                           /* forget the old tags */
+blackbox_filter_add(&h, "FRX");
+```
+
+Kept as an assertion rather than quietly reordered, because it fails in the direction that fills the
+ring: a relay told to capture only frames would instead capture the lot and evict them -- and on a
+busy site that is I.11's margin going to zero as well.
+
+**The decision:** either the mode goes on after the clear, always, and the API says so; or `clear`
+leaves the mode alone and a caller who wants filtering off says so. The bench case for deciding it is
+`diag filter` at a busy site, and it is adjacent to the filter-persistence question in I.15.
+
+## I.15 A station filter does not persist, and is not part of SETTINGS
+
+**Status: OPEN, and it blocks the CONTROL system tests** (doc/node.md finding 28(c), audited
+2026-12-03). There is no mention of `filter` anywhere in `iotdata_node_settings.h`: the table is RAM
+only. So an operator's policy -- the one thing in that module that is a DECISION rather than an
+observation, as its own header says -- evaporates on the next restart and every blocked station is
+re-admitted silently.
+
+The stations table forgetting what it HEARD is correct; the filter forgetting what it was TOLD is a
+choice nobody has made explicitly. And it is not only persistence: a test that sets a filter, reboots
+the node and asserts the filter is still there is also the test that says what a reset MEANS for
+operator policy, which is the same question for diagnostics' filter (I.14) and for anything else the
+operator sets at run time rather than in configuration.
+
+**The decision:** does a filter belong in the state block -- where `settings_commit` already flushes
+and the version guard already exists -- or is fail-open-on-reboot the intended policy and the
+documentation should say so? Until it is decided, a system test cannot assert either behaviour
+without pinning whichever one the code happens to have.
+
+## I.16 Two families, one prefix: `IOTDATA_NODE_DIAG_*` is both a macro and a wire value
+
+**Status: OPEN, tracked rather than fixed** (doc/node.md finding 36, 2026-12-03). The five
+instrumentation macros -- `IOTDATA_NODE_DIAG`, `_DIAG_SCHEDULE`, `_DIAG_CONSOLE`, `_DIAG_SETTINGS`,
+`_DIAG_TEXT` -- took that prefix when `IOTDATA_NODE_TRACE*` was renamed, and
+`iotdata-library/iotdata_node.h` already documents `IOTDATA_NODE_DIAG_*` as the DIAGNOSTICS TLV's
+type space: *"u8, IOTDATA_NODE_DIAG_* -- what DATA holds"*, with `IOTDATA_NODE_DIAG_BLACKBOX = 0x00`
+its only member.
+
+**Nothing is broken and nothing is ambiguous today.** The macros are function-like and the wire
+constant is a value, so no call site can be read two ways and no build can resolve one as the other.
+The cost is to a reader and to a sweep: `grep IOTDATA_NODE_DIAG_` returns two unrelated things, and
+it crosses the namespace line -- a bare `iotdata_*` name is the library's, `iotdata_node_*` is ours,
+and this is an OURS macro sitting inside a THEIRS value family.
+
+**What makes it real is the second wire value.** The type space exists because the DIAGNOSTICS TLV
+was designed to carry more than blackbox CSV -- a file, a coredump, a counter block -- and the day
+`IOTDATA_NODE_DIAG_FILE` is added it lands in the middle of the macros, in a different repo, by
+somebody reading the wire spec. **So the deadline is that commit, not this week.**
+
+**Three ways out:** suffix the macros into their own space (`IOTDATA_NODE_DIAG_RECORD*`); give the
+wire values a space of their own (`IOTDATA_NODE_DIAGNOSTICS_TYPE_*`, which matches the key they ride
+with); or accept the overlap deliberately and say so at both definitions. The second is the one to
+prefer -- the wire family has a single member and a name already inconsistent with its own key -- but
+it is a cross-repo rename of a protocol constant. Recorded at both definitions in the meantime.
