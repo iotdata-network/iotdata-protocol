@@ -80,7 +80,7 @@ oddities at all.
 | 0x00 | RECEIVE | advertisement | kvr | field | up |
 | 0x01 | VERSION | report, static | kvr | field | up |
 | 0x02 | VARIANT | report, static | kvr | **index** | up |
-| 0x03 | CONTROL | command + inventory | kvr | field = command | both |
+| 0x03 | CONTROL | the **application's** commands + inventory | kvr | key = an application command | both |
 | 0x0A | REQUEST | question + inventory | kvr | field = request | both |
 | 0x04 | STATUS | report, dynamic | kvr | field (some repeated) | up |
 | 0x05 | CONFIG | report + **mutable** | kvr | field | both |
@@ -168,22 +168,45 @@ node, ask each type for everything, and it tells you what it has.
 The rule needs a wire form, and there is exactly one for every type:
 
 ```
-REQUEST (0x0A)  key = SUBJECT  value:  [ subject-specific selection ... ]
-CONTROL (0x03)  key = SUBJECT  value:  [ action:u8 ][ subject-specific arguments ... ]
+REQUEST (0x0A)  key = SUBJECT  value:  [ subject-specific selection ... ]      a REPORT subject, key < 0x40
+                key = SUBJECT  value:  [ action:u8 ][ arguments ... ]          a SUBSYSTEM, key >= 0x40
 ```
 
-**NEITHER TYPE DEFINES ANY KEYS OF ITS OWN**, which is the whole of it: every other kvr type has a
-key table, these two have the subject space. The shape got here in three steps, all in two days --
-two keys of one type (`REQUEST` 0x00 and `CONTROL` 0x01 of CONTROL), then one fixed key each of two
-types, then no key at all, because once REQUEST was its own type its fixed key said nothing the TLV
-type had not already said. A fixed key is not a discriminator; it is a constant. §2b1 has the rest.
+**ONE TYPE, AND THE SUBJECT'S RANGE IS THE DISCRIMINATOR.** Below 0x40 the subject is a report and
+its value is a selection; at 0x40 and above it is a subsystem and its value is a verb with its
+arguments. `iotdata_node_subject_has_action()` and `..._has_selection()` are that test, and they are
+the only thing anywhere that tells a question from a command.
+
+**REQUEST DEFINES NO KEYS OF ITS OWN**, which is the whole of it: every other kvr type has a key
+table, this one has the subject space. The shape got here in four steps -- two keys of one type
+(`REQUEST` 0x00 and `CONTROL` 0x01 of CONTROL), then one fixed key each of two types, then no key at
+all (because once REQUEST was its own type its fixed key said nothing the TLV type had not already
+said), and finally, on 2026-12-06, the verbs' TRANSPORT followed their subjects into REQUEST. A
+fixed key is not a discriminator; it is a constant. §2b1 has the rest.
+
+**THE LAST STEP WAS A SEPARATE STEP, and it is worth saying why:** renumbering the verbs' subjects to
+0x40+ did not move them. For nine days the subjects said "subsystem" while the frames still arrived
+as CONTROL, and the sentence in this document claiming otherwise was describing an intent rather
+than the code. The two halves of a change like that are not one change, and the paragraph that
+assumes they are is the one that goes stale silently.
+
+```
+CONTROL (0x03)  key = an APPLICATION key, 0x00..0xFF   value: whatever that key takes
+```
+
+**CONTROL HAS NO SUBJECTS, NO RANGE RULE AND NO PLATFORM KEYS.** The whole 256-key space is the
+device's, so 0x40 in CONTROL is an ordinary application key and collides with nothing. What a node
+advertises in its CONTROL inventory is its application's keys, bare -- the key IS the command, so
+there is no action byte -- and for most nodes the answer is EMPTY, which is an answer: "I implement
+none". The platform reads nothing out of this type and passes each key, value and length to the
+application's `control_app` hook.
 
 **A subject is a superset of a TLV type.** Most subjects are types, but setting a station id is
 about no type at all, and neither is blocking a station -- so the byte addresses a wider space:
 
 ```
 0x00..0x3F   the TLV types, verbatim, keeping their own system/proprietary split
-0x40..0x7F   system subjects that are NOT types -- NODE, MESH
+0x40..0x7F   SUBSYSTEMS -- system subjects that are NOT types: NODE, MESH, RECORDER, STORE
 0x80..0xFF   proprietary subjects
 ```
 
@@ -191,13 +214,44 @@ That gives the mesh an honest home. It was never a TLV type -- its state is repo
 upper range -- so its *mutation* had nowhere to sit except bolted onto a report type. As a subject
 it needs neither.
 
+**AND THE RANGE IS LOAD-BEARING, NOT MERELY TIDY (2026-12-06).** The two halves of the system space
+answer different questions, and which half a key is in says **how to read its value**:
+
+| range | what it is | the value is |
+|---|---|---|
+| `0x00..0x3F` | a REPORT subject | a SELECTION -- which keys, which scope, which rows |
+| `0x40..0x7F` | a SUBSYSTEM | `[action][args]` -- a verb done to the thing named |
+
+Before this, verbs hung off report types: a DIAGNOSTICS report and *clear the recorder* were both
+subject 0x06, told apart only by the TLV type, which is what §2b1 records as the cost of making the
+subject the key. Numbering them apart pays that cost back -- one range check decides how to parse a
+value -- and it stops being a convention nobody can enforce, because **there is no list to forget a
+new subsystem from.** `subject_has_action()` was five hand-written cases and is now `subject >=
+0x40`.
+
+**A subsystem is named for the thing operated on, never for the report it feeds.** RECORDER is the
+blackbox, whose report is DIAGNOSTICS; STORE is the content store, whose report is CONTENT. You do
+not clear a report, you clear the recorder that produces it. The node's own station and filter tables
+are NODE's, for the reason STATUS puts FILTERS in its any-node range: any node that hears traffic has
+them, and they are not a mesh concept.
+
+**So CONTROL has no system verbs left at all, and that is the point of the move.** Every verb this
+protocol defines now hangs off a subsystem and travels as REQUEST. CONTROL and CONFIG are the
+application's two types outright -- 256 keys each, nothing here allocated in either -- which is what
+§2b1's "four types carry four different things" table promised and the numbering had not yet
+delivered.
+
 An empty selection is the unqualified request. A non-empty one is subject-specific, because each
 subject owns its inner protocol: VERSION reads it as a list of keys, STATUS reads it as a scope byte
 followed by optional keys, and a proprietary subject reads it however its vendor likes.
 
-**An action id is scoped by its subject, exactly as a key and an event id are.** DIAGNOSTICS defines
-*enable*, *clear*, *dump*; NODE defines *reboot*, *reset*, *set-station*; MESH defines
-*filters-update*, *peers-clear*. Nothing collides because nothing shares a namespace.
+**An action id is scoped by its subject, exactly as a key and an event id are.** RECORDER defines
+*enable*, *clear*, *dump*; NODE defines *reboot*, *reset*, *rollback* and its two tables; MESH
+defines *peers-clear*; STORE defines the content store's words. Nothing collides because nothing
+shares a namespace -- and the one case where that had already gone wrong is worth recording: NODE's
+table verbs were scoped to STATUS and numbered from 0x00 while NODE's own verbs were also numbered
+from 0x00, so `ACTION_NODE_REBOOT` and `ACTION_NODE_STATIONS_DUMP` were both 0x00, both spelled
+NODE, and distinguished only by which subject a caller happened to pass. They are one group now.
 
 This replaces a scheme where a control key was **derived** from the type as `type << 3`, reserving
 eight keys per type. That scheme had three problems, and the third is the one that matters:
@@ -230,12 +284,18 @@ A question and a command are not two halves of one thing. They are one half each
 | **REQUEST + SETTINGS** | the **node platform's** | yes -- an application can neither alter nor extend either |
 | **CONTROL + CONFIG** | the **application's** | no -- the verbs and the rows are both the device's |
 
-CONFIG's system key half has been reserved and empty since it was designed, because the rows belong
-to the device. CONTROL's verbs belong to the device for exactly the same reason: the built-ins are a
-floor, and `iotdata_node_control_init()` is how a device adds its own. REQUEST has no such hook and
-never will -- *asking* is asking, whatever the device is -- and neither does SETTINGS, which is the
-protocol's own state. So "what the protocol does" and "what this device does" are two axes now,
-instead of CONTROL carrying both.
+CONFIG's system key half is offered rather than reserved, because the rows belong to the device.
+CONTROL's keys belong to the device for exactly the same reason, and as of 2026-12-06 they are **all**
+of them: the platform's verbs left for REQUEST, so CONTROL has no floor, no range rule and no system
+half at all. A device registers its keys with `control_app_keys` and reads them in a `control_app`
+hook; the platform inspects neither. REQUEST has no such hook and never will -- *asking* is asking,
+whatever the device is -- and neither does SETTINGS, which is the protocol's own state. So "what the
+protocol does" and "what this device does" are two axes now, instead of CONTROL carrying both.
+
+**Two hooks, deliberately, and not one.** `control` takes `(subject, action, args)` and serves
+REQUEST's subsystem verbs, where a device extends a space the platform defines; `control_app` takes
+`(key, value, length)` and serves CONTROL, where there is no such space. Collapsing them would mean
+handing an application key a subject it does not have.
 
 **The line already existed.** It was CONTROL's two keys, and 2026-11-26's normalisation made them
 separately selectable (`ctrl request` / `ctrl control`), because an inventory's two halves are
@@ -268,28 +328,41 @@ What follows from it:
 - **The inventory entry is a BARE SUBJECT.** "You may ask me for VERSION" is the subject as key with
   no value at all. So an offer and an unqualified request are the same two bytes in opposite
   directions, which is correct: the frame's direction is what tells them apart, and always was.
-- **One key space for both types, which is the cost.** The TLV type is now the only thing that tells
-  a question from a command. `stat scope=node` and `node-filters-dump` are byte-for-byte identical
-  entries -- subject STATUS, one byte of value, 0x01 -- because `STATUS_SCOPE_NODE` and
-  `ACTION_NODE_FILTERS_DUMP` are both 0x01. Under the fixed keys they differed in their first byte.
-  This was accepted deliberately: the discriminator belongs to the type, which is what the split was
-  for, and a stale decoder was never the worry (one built before the split does not know type 0x0A
-  and skips the whole TLV). What stands in for the redundancy is `subject_has_action()`, asked by the
-  CONTROL arm before it reads a value's first byte as a verb -- which refuses the subjects that bear
-  no verbs at all (`vers serial`, `sett station`) and cannot catch one that bears both.
+- **One key space for both types, which was the cost -- AND IT HAS SINCE BEEN PAID BACK.** The TLV
+  type was for a fortnight the only thing telling a question from a command: `stat scope=node` and
+  `node-filters-dump` were byte-for-byte identical entries -- subject STATUS, one byte of value,
+  0x01 -- because `STATUS_SCOPE_NODE` and `ACTION_NODE_FILTERS_DUMP` were both 0x01. Accepted
+  deliberately at the time: the discriminator belongs to the type, which is what the split was for,
+  and a stale decoder was never the worry (one built before the split does not know type 0x0A and
+  skips the whole TLV). `subject_has_action()` stood in for the redundancy, and the honest admission
+  was that it *"cannot catch one that bears both"*.
+  **No subject bears both since 2026-12-06.** Verbs moved off the report types onto subsystems at
+  0x40 and above (§2b), so the subject's own range says whether its value is a selection or a verb,
+  the two frames above now differ in their first byte again, and the thing this bullet apologised for
+  cannot be constructed. The gateway's own test asserted the identity; it asserts the difference now,
+  and says why the inversion is the point.
 - **REQUEST is itself requestable**, like every other reportable type, so a REQUEST report can be
   asked for and a reporting rule may name `request`.
 - **And a rule can now narrow an inventory**, because a rule's key window addresses the key space,
-  which is the subject space: base 0x40, mask 0b11 is `{NODE, MESH}`.
+  which is the subject space: base 0x40, mask 0b1111 is `{NODE, MESH, RECORDER, STORE}` -- the whole
+  subsystem set in one rule, which is what numbering them contiguously from 0x40 buys.
 
 ### Four types carry four different things
 
 | type | carries | whose | examples |
 |---|---|---|---|
-| **SETTINGS** | values that configure the **protocol** | platform | station id, reporting schedule, receive schedule |
-| **REQUEST** | **questions** | platform | tell me your version; tell me just your serial |
+| **SETTINGS** | values that configure the **protocol** | platform | station id, reporting schedule, receive schedule, the filter policy |
+| **REQUEST** | **questions**, and the platform's **verbs** | platform | tell me your version; tell me just your serial; reboot; clear the recorder |
 | **CONFIG** | values that configure the **device** | application | sample interval, thresholds, calibration |
-| **CONTROL** | **verbs** | application | reboot, reset, dump, update a table |
+| **CONTROL** | the **application's** commands | application | whatever this particular device can be told to DO |
+
+**REQUEST carries the verbs as well as the questions, as of 2026-12-06**, which is why the second row
+reads as it does. A question and a command are both *an instruction with a defined answer*, and
+keeping them in one type is what let CONTROL empty out completely for the application -- the point of
+the exercise. Asking is still the common case and still what the type is named for; §2b's subsystem
+range is how a reader tells one from the other, and the naming is the weaker half of the result:
+`REQUEST` describes the common case rather than the whole. A rename to say *whose* rather than *what*
+(the platform's pair against the application's) is a live question and deliberately not taken yet.
 
 The line between the first two is not "node protocol versus the rest" -- a station id is *base*
 protocol and still belongs in SETTINGS. What unites SETTINGS is that it configures **the protocol's
@@ -540,10 +613,11 @@ tolerable if the node says what it is.
 | 0x03 `SERIAL` | a stable per-device id, never a removable NIC's address |
 | 0x04 `CAPABILITIES` | 16-bit entries, `[key:4][mask:12]`, big-endian |
 
-**Capabilities are static properties; CONTROL is operative actions.** The distinction is normative
+**Capabilities are static properties; a verb is an operative action.** The distinction is normative
 and the two must not be derived from one another. "I have mesh capability" is a property and belongs
-here; "disable meshing" is an action and belongs in CONTROL. A node can have a capability it exposes
-no command for, and a command that corresponds to no declared capability.
+here; "disable meshing" is an action and belongs to the MESH subsystem (and so travels as REQUEST). A
+node can have a capability it exposes no verb for, and a verb that corresponds to no declared
+capability.
 
 The encoding already supports rule (a) twice over: the 4-bit key gives 8 system capability groups
 and 8 proprietary, and the 12-bit mask gives 6 system bits and 6 proprietary within each.
@@ -643,42 +717,57 @@ held in the registry, not restated per node -- which is the point of the ids bei
 
 ### 3.4 REQUEST (0x0A) and CONTROL (0x03) -- what this node can be asked, and told
 
-Questions and commands, and the inventory of each. The key selection rule reads naturally here: an
-unqualified CONTROL request returns every command the node accepts, and a qualified one actuates
-those commands; an unqualified REQUEST request returns every subject the node will answer for.
+Questions and commands. **Both halves are REQUEST's** since 2026-12-06; CONTROL is the application's
+own type and shares nothing with it but a channel.
 
-Driving a node is **two types, each keyed by the SUBJECT** (§2b, §2b1):
+| type | key | value | whose |
+|---|---|---|---|
+| REQUEST 0x0A | a report subject, `< 0x40` | `[selection...]`, empty for the unqualified ask | the protocol's |
+| REQUEST 0x0A | a subsystem, `>= 0x40` | `[action][args...]` | the protocol's |
+| CONTROL 0x03 | an application key, any of 256 | whatever that key takes | the **device's** |
 
-| type | key | value |
-|---|---|---|
-| REQUEST 0x0A | the subject | `[selection...]`, empty for the unqualified ask |
-| CONTROL 0x03 | the subject | `[action][args...]` |
+The key selection rule reads naturally on both: an unqualified REQUEST returns every subject the
+node will answer for **and every verb it accepts**, each in the shape a frame addressed to it would
+take; a qualified one narrows to the subjects named, or actuates, depending on the subject's range.
+An unqualified CONTROL returns the application's keys, bare -- and for most nodes that is empty.
 
 Everything that used to be a key of its own is now a `(subject, action)` pair -- the subject in the
 kvr key, the action leading the value:
 
 ```
-control(NODE,        reboot, [delay_s:u16])
-control(NODE,        reset, token, which)
-control(NODE,        rollback)
-control(DIAGNOSTICS, enable, category)
-control(DIAGNOSTICS, clear, [stamp:u32])
-control(DIAGNOSTICS, dump)
-control(STATUS,      stations-dump | filters-dump)
-control(STATUS,      filters-update, [station:u16, action:u8] * N)
-control(STATUS,      filters-clear, scope:u8)
-control(MESH,        peers-update, [station:u16, action:u8] * N)
-control(MESH,        peers-clear | peers-dump)
-control(CONTENT,     ... see NOTES_CONTENT)
+request(NODE,     reboot, [delay_s:u16])
+request(NODE,     reset, token, which)          -- DECLARED, ADVERTISED, UNIMPLEMENTED: see NOTES_ISSUES I.19
+request(NODE,     rollback)
+request(RECORDER, enable, category)             -- the subsystem; its REPORT is DIAGNOSTICS
+request(RECORDER, clear, [stamp:u32])
+request(RECORDER, dump)
+request(NODE,     stations-dump)
+request(MESH,     peers-update, [station:u16, action:u8] * N)
+request(MESH,     peers-clear | peers-dump)
+request(STORE,    ... see NOTES_CONTENT)        -- the subsystem; its REPORT is CONTENT
 ```
+
+**A SUBSYSTEM IS NAMED FOR THE THING IT OPERATES ON, never for the report it feeds** -- RECORDER
+rather than DIAGNOSTICS, STORE rather than CONTENT -- because one subsystem can feed several reports
+and a report can draw on several subsystems. Naming the verb after the report ties them together for
+no reason.
+
+**THE FILTER VERBS ARE GONE.** `filters-update` and `filters-clear` were retired on 2026-12-06 and
+their action numbers deliberately not reused: the filter policy is **indexed SETTINGS data** (key
+0x03, §2b), so a manager reads the rows, keeps the indices, and adds or deletes individually or in
+groups. An empty KVR clears. A policy is a set of rows, and a set of rows wants an address per row,
+not a verb and a whole-block rewrite.
 
 **THE COMPLETE AND NORMATIVE LIST IS [NOTES_CONTROL](NOTES_CONTROL.md) §4.2**, with the argument
 bytes of each. The sketch above is a shape, and it has been wrong before: it carried
 `set-station`, `set-trigger` and `get-trigger` long after they stopped being commands. **Writing a
 value is not a verb** -- it belongs to a mutable TYPE, SETTINGS for the protocol's own values and
 CONFIG for the device's -- and those three became SETTINGS keys, taking the 0x00..0x0F "common"
-action band with them. The FILTERS verbs are also shown against MESH here and are STATUS's: those
-tables are reported inside STATUS, so mutating them is a verb about that subject.
+action band with them. **The filter policy went the same way, two weeks later and for the same
+reason**: it was two verbs about a table, and a table of rows is data. That it took a second pass to
+see is the point -- "writing a value is not a verb" applies to a SET of values just as it does to
+one, and the verbs survived the rule that should have retired them because a policy did not look
+like a value.
 
 Note what the generic shape buys beyond tidiness: `DIAGNOSTICS_ENABLE` was a flat key with a
 one-byte value, so it could say *whether* to record but never *what*. As an action it takes
@@ -787,15 +876,79 @@ scheduled by any means.
 
 A node with nothing application-shaped to configure answers with an empty kvr, which is an answer.
 
-**Rule (a) applies unchanged: 0x00-0x7F is system and 0x80-0xFF is the implementation's.** The
-system half is *reserved and empty* -- a device puts its own settings in the proprietary half like
-any other proprietary key.
+**Rule (a) applies unchanged: 0x00-0x7F is system and 0x80-0xFF is the implementation's.** A device
+puts its own rows in the proprietary half like any other proprietary key, and nothing here will ever
+claim one of them.
 
-Reserving a half that nothing occupies is deliberate. If an app-level setting ever proves universal
-enough to standardise -- a sample interval, say -- the number it wants must not already be in use
-across a fleet of devices, or standardising it becomes a breaking change rather than an addition.
-128 keys is more than any device here plausibly needs, so the reservation costs nothing and keeps
-the option open.
+**The system half is NOT empty, and saying it was is what this paragraph got wrong (corrected
+2026-12-06).** It said *"reserved and empty"*, and the implementation never matched: the library
+offers ten X-macro config BLOCKS -- mesh, the E22 radio, mqtt, ddup, the recorder, stat, cart, the
+battery, content, the downstream hold -- and an application that splices one in inherits its row
+ids. Eighty-two rows, all in the lower half. The correction is to the description, not to the
+practice, which is sound and worth keeping: **centrally allocated ids are what let ONE manager's row
+table read the same row on every node in a fleet.**
+
+So the lower half is **offered, not reserved**: the same standing kvr itself has in §2b -- available
+to anyone, adopted automatically by no one. A device that includes no blocks has all 128 of them free
+and may use them; it simply cannot then adopt a block later without colliding, which is why its own
+rows belong at 0x80 and up.
+
+The reservation argument the old text made still holds for the part that matters. If an app-level
+setting ever proves universal enough to standardise, the number it wants must not already be in use
+across a fleet -- and the top-bit split is what guarantees it, because a device's own rows are
+somewhere this half will never allocate. What the split does NOT promise is an empty lower half; it
+promises a clean upper one.
+
+### The filter policy (key 0x03)
+
+**Who this node will accept a frame from, as DATA rather than as a verb** (2026-12-06). It was two
+STATUS actions, `FILTERS_UPDATE` carrying `{station, action}` pairs and `FILTERS_CLEAR` carrying an
+all/manual/auto scope; both are retired and their numbers are not reused.
+
+```
+value = N x [index:u8][station:u16][action:u8]        4 bytes an entry, N from the length
+```
+
+**An entry is addressed by its INDEX, which is the point.** The verb could only restate the pairs it
+wanted, so there was no way to change one row, and no way to tell "re-point this row at another
+station" from "write both rows" (I.14). Matt: *"it makes it more possible to do discrete changes
+rather than having to send a whole block update. so a management station can read and keep track (if
+it wants) the index+entry and then just individual or in group delete/add as needed."* Both grains
+work: a record may carry one entry or several, and the only framing rule is that its length divides
+by the entry size.
+
+**The index space halves at its top bit, and that is rule (a), not a convention of its own.**
+
+| range | whose | where it lives |
+|---|---|---|
+| `0x00..0x7F` | the **operator's** | this setting: persisted, reported, writable over the air |
+| `0x80..0xFF` | the **application's** | its own live table, added by its own logic |
+
+Matt, on why that is the right split rather than a flag beside it: *"the nice thing about the high
+bit for auto entries is that it aligns with the idea that high bit is application/vendor specific,
+because it is the application/vendor specific logic that has to decide why to add an auto entry."*
+So the index CARRIES the manual/auto distinction instead of a byte agreeing with it — which is why
+STATUS's filter entry spends its fourth byte on the index now and not on a `source` that could have
+contradicted it, at no cost in size.
+
+**Writing it.** `action = NONE` clears the row named — the vocabulary already had that word, so the
+per-entry delete needed no new action, only an address to apply it to. `BLOCK` or `ALLOW` sets it. An
+**empty value** clears every row in the operator's half. An entry naming `0x80` or above is
+**ignored, not refused**, which is the ignore-unknown rule applied to a half this side does not own,
+so the rest of a mixed write still takes and the report afterwards says what did.
+
+**Reading it back returns the operator's rows only.** The application's rows are STATUS's, where they
+are *observation*; a settings read that included them would let a read-modify-write turn what a node
+LEARNED into policy it must now keep.
+
+**What retiring the clear cost, stated plainly:** "forget what you learned" has no wire form any
+more. That is the principle being real rather than an omission — the upper half is never written from
+here — and it is not lost, only local: the relay's `mesh clear` console verb drops the learned rows,
+which is where a local question belongs. The operator's rows are cleared by writing the setting.
+
+**And this is what resolves I.15.** A filter was RAM-only: set one by hand and it survived until the
+next reboot, then silently was not there. It persists now because it is a setting, which also means
+`reset defaults` clears it — operator policy is treated the way the station id and the schedule are.
 
 ### Where it is kept
 
@@ -808,6 +961,17 @@ so a config value *is* a length and some bytes; the type lives in the node's own
 has to know it anyway in order to validate a write. Typing the store as well would put the same
 knowledge in two places and force the seam to reconcile NVS's typed getters with a file that has
 none.
+
+**And that is true of the WIRE for the same reason, which the implementation took until 2026-12-06
+to match.** A CONFIG record is `[key][vlen][value]` and carries no type: the receiver looks the key
+up in its own table, knows the width it expects, and refuses a length that disagrees -- so there is
+no frame that can make a node read a row as something it is not. The implementation had instead
+packed `[id:12][type:4]` into a word of its own, which made CONFIG the one node type that was not a
+kvr, cost a mechanism all to itself for selecting rows (a twelve-bit addressing unit where every
+other subject's is a key), and spent a byte per row on information only a reader WITHOUT the table
+could use. A gateway is that reader, and what it does now is report the id and the bytes and make no
+claim about them -- the consumer beyond it reads them against the row it asked for. Translating them
+for a known device is a plausible gateway plugin; guessing at them is not.
 
 One blob per key rather than one blob for everything, because that is the grain NVS already works
 in: a single write does not rewrite the rest, and wear spreads. Protocol configuration takes a

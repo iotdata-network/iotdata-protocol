@@ -830,7 +830,7 @@ busy site that is I.11's margin going to zero as well.
 leaves the mode alone and a caller who wants filtering off says so. The bench case for deciding it is
 `diag filter` at a busy site, and it is adjacent to the filter-persistence question in I.15.
 
-## I.15 A station filter does not persist, and is not part of SETTINGS
+## I.15 A station filter does not persist, and is not part of SETTINGS — **RESOLVED 2026-12-06**
 
 **Status: OPEN, and it blocks the CONTROL system tests** (doc/node.md finding 28(c), audited
 2026-12-03). There is no mention of `filter` anywhere in `iotdata_node_settings.h`: the table is RAM
@@ -848,6 +848,13 @@ operator sets at run time rather than in configuration.
 and the version guard already exists -- or is fail-open-on-reboot the intended policy and the
 documentation should say so? Until it is decided, a system test cannot assert either behaviour
 without pinning whichever one the code happens to have.
+
+**RESOLVED 2026-12-06.** The filter policy is SETTINGS key `FILTER` (0x03), persisted in the
+settings state block (version 4 -> 5), with each row addressed by an index whose top bit is the
+manual/auto split. `FILTERS_UPDATE` and `FILTERS_CLEAR` are retired: a write is not a verb. See
+NOTES_NODE.md §2b "The filter policy". This also resolves I.14's swap-one-filter-for-another trap,
+because a row is now addressed and can be re-pointed. The consequence, accepted deliberately: `reset
+defaults` now clears operator policy, the same way it clears the station id and the schedule.
 
 ## I.16 Two families, one prefix: `IOTDATA_NODE_DIAG_*` is both a macro and a wire value
 
@@ -874,3 +881,200 @@ wire values a space of their own (`IOTDATA_NODE_DIAGNOSTICS_TYPE_*`, which match
 with); or accept the overlap deliberately and say so at both definitions. The second is the one to
 prefer -- the wire family has a single member and a name already inconsistent with its own key -- but
 it is a cross-repo rename of a protocol constant. Recorded at both definitions in the meantime.
+
+## I.17 The platform's own module rows live in CONFIG, which is the application's type
+
+**Status: OPEN, and deliberately deferred** (raised 2026-12-04, scoped 2026-12-06 during the
+REQUEST/SETTINGS refactor). Matt, on being shown the count: *"i'm still a bit uncomfortable with now
+polluting config with node specific stuff (ddup, mesh, bbox, etc), but i'll live with it for now and
+think about it a bit more. i suspect i will move it to settings at some point, in the same way that
+diagnostic controls and mesh and other controls should also move to request, but I don't want to do
+that bigger blast radius yet. it requires some more thoughtful design to be honest."*
+
+**The facts.** CONFIG is documented as *"what the DEVICE is set to: the application's own settable
+parameters"*, and NOTES_NODE §2b1 says what unites it is that it configures **the thing the device is
+for**. Eighty-two of the rows in the tree are not that. They are platform MODULE parameters, offered
+as X-macro blocks an application splices in:
+
+| block | rows | what it configures |
+|---|---|---|
+| mesh | 28 | beacon cadence, TTLs, forward jitter, the ack engine |
+| lora (E22) | 9 | channel, power, packet rate, LBT |
+| cart | 8 | the availability window |
+| ddup | 7 | peers, hold, delay |
+| mqtt | 7 | broker URL, client id, reconnect backoff |
+| blackbox | 6 | the recorder's bounds and file generations |
+| battery | 5 | capacity, charge thresholds |
+| stat | 5 | display and publish cadences |
+| content | 4 | whether content and OTA are accepted |
+| down | 3 | the downstream hold TTLs |
+
+Apply §2b1's own test and most of them are SETTINGS material: a broker URL and a beacon interval
+configure the protocol's own behaviour, not what the device is for. A battery capacity and a display
+cadence arguably are the device's. **The line is real but it is not clean, and that is the design
+thought this entry is waiting for.**
+
+**Why it was not done with the 8-bit record (2026-12-06).** The refactor that made a row id a kvr key
+had to decide where these rows sit, and moving them would have meant: a SETTINGS key per subsystem
+carrying a sub-kvr, the gateway's fused text config file reopened, and the validate/notify machinery
+(which is CONFIG's, and good) either duplicated or reached across. That is a far larger change than
+the encoding, and bundling them would have made both unreviewable.
+
+**What was done instead, and it is not nothing.** The row id space now halves at the top bit like
+every other space in this protocol: `0x00..0x7F` holds the offered blocks by CONVENTION, `0x80..0xFF`
+is the device's own and is never claimed. So an application's rows cannot collide with a block it
+later adopts -- which was a live hazard, not a hypothetical: the relay's own five rows sat at
+`0x001..0x005` and the build-time uniqueness guard refused them the moment the `down` block landed on
+`0x00..0x02`. **The split is what makes the eventual move safe rather than another renumber.**
+
+**The decision:** whether these blocks become SETTINGS entries keyed by subsystem; and if so, what
+happens to the per-row validate/notify hooks, which are CONFIG's best feature and have no equivalent
+in SETTINGS. Until then CONFIG carries both, and the convention above is what keeps them apart.
+
+## I.18 The cart window is a RECORDER action, and it is not the recorder
+
+**Status: OPEN, small** (found 2026-12-06 while regrouping the actions onto subsystems).
+`IOTDATA_NODE_ACTION_DIAG_CART_ENABLE` opens and closes a node's AVAILABILITY WINDOW -- the side Pi
+and modem a relay switches 5V to. It arrived as diagnostic instrumentation and so was numbered with
+the blackbox's verbs, and when every verb moved off the report types onto subsystems it travelled
+with them: it is now action 0x03 of **RECORDER** (0x42), whose other three verbs are the blackbox's
+enable, clear and dump.
+
+**Nothing is broken.** It dispatches correctly and the relay services it. The objection is only that
+the subject is a lie: you do not enable the cart window on the recorder, and the next person adding a
+recorder verb will number it 0x04 next to something that has nothing to do with recording.
+
+**The decision:** NODE (it is a node-level power concern, and NODE already owns reboot and the
+tables); a CART subsystem of its own (0x44, honest but spent on one verb); or a PROPRIETARY subject
+at 0x80+ (which is arguably where it belongs, the cart being one deployment's hardware rather than
+anything this protocol defines). The third is the tidiest reading of principle (a) and the one to
+prefer unless the window generalises.
+
+## I.19 `NODE/RESET` is declared, advertised, and implemented nowhere
+
+`IOTDATA_NODE_ACTION_NODE_RESET` (0x01) has existed since the NODE subsystem did, with a documented
+argument shape — *"args: identity token, then RESET_*"* — and two values, `RESET_FACTORY` (wipe
+everything) and `RESET_DEFAULTS` (configuration back to defaults).
+
+**Nothing implements it.** A grep over the whole tree finds the three `#define`s, one appearance in
+`iotdata_node_control.h`'s `node_actions[]` — which is the list a node ADVERTISES in its CONTROL
+report — and no handler on any node. The relay's `relay_action_node()` does not case it, the
+gateway's `ctrl_action_node()` does not, and `iotdata_node_process_control()` services REBOOT and
+ROLLBACK itself and passes everything else to the app hook, which no app claims.
+
+So a manager that reads a node's command inventory is told the node can be reset, and a frame that
+asks it to is counted as a command and does nothing. That is worse than the action not existing: the
+inventory is the one thing a manager has no way to check against.
+
+**It was found while doing the filter move** (2026-12-06), because the filter policy becoming a
+SETTING makes RESET load-bearing in a way it was not before: operator policy now persists, so
+"configuration back to defaults" now has filters in its scope, and §2b's settings section says so.
+
+**What it needs, and why it is not done here.** Three decisions, none of them mechanical:
+
+1. **The identity token.** The argument exists to stop a broadcast frame resetting a whole site, and
+   its shape was never pinned down. The obvious candidate is the node's own station id — a sender
+   must know *which* node it is resetting, which a broadcast by definition does not — but "obvious"
+   is not the same as decided, and a guard that is easy to satisfy by accident is not a guard.
+2. **What each value actually clears.** `RESET_DEFAULTS` is the settings block and the config table.
+   `RESET_FACTORY` is "wipe everything", which has to say whether it includes the station id (losing
+   it costs a site visit, which is the whole argument of the state-version note in
+   `iotdata_node_settings.h`), the content store, and the recorder.
+3. **Whether it reboots**, and whether the report goes out first.
+
+**The app hook is decided already.** Matt, 2026-12-06: *"somehow the node platform api needs to have
+a way that the app can register a callback hook which is 'reset', as the app might want to do some
+activities as well as clear out config data."* And its ordering: the platform clears settings and
+config first, **then** calls the app's hook, so the app acts on a defaulted state rather than racing
+the clears. That hook is NOT added yet, deliberately — a callback with no caller is dead code, and
+its caller is the reset this entry is about.
+
+
+---
+
+## I.20 `iotdata_node_control_init()` has no production caller
+
+**Status: open, noted 2026-12-06.** The hook by which a device adds its own *named* command to the
+control vocabulary — the table the gateway resolves a manager's word against — is called from
+exactly one place in the tree: `test_node_control.c`. No application uses it.
+
+This is the same shape as [I.19](#i19), found the same day and worth keeping separate from it because
+the remedy differs. I.19 is a command that is advertised and does nothing. This is a mechanism that
+works and nothing reaches for.
+
+**Why nothing reaches for it, which is the actual question.** It extends the vocabulary that resolves
+a *name* to a `(subject, action)` pair, and after 2026-12-06 that vocabulary is the **platform's**:
+every word in it travels as REQUEST, and an application's commands are CONTROL keys with no subject
+and no action. So a device adding a named verb is adding it to the platform's space — which is
+exactly what a *subsystem* extension is for and exactly what an *application command* is not. The
+two things that might have called it both want something else:
+
+- the relay's `measure` is an application key, so it goes through `control_app` and needs no name on
+  the node at all (`ctrl-send 0x00=03` carries the key itself);
+- a device that genuinely extends a subsystem passes its pairs in `iotdata_node_control_report_t`,
+  which is how the mesh's verbs already reach the inventory.
+
+**So the decision is probably to delete it**, and the reason to write it down rather than do it is
+that deleting a hook is a statement that no device will ever name its own verb — which touches the
+unbuilt project-template work, and `NOTES_NODE.md` §3.4. If a device
+*should* be able to name a verb, the hook is right and the gap is that nothing documents it.
+
+**What exists in the meantime.** `ctrl-send <key>=<hex>` (2026-12-06) is the one road to the CONTROL
+TLV, and it needs no vocabulary by design: `conf-set` already writes CONFIG rows this gateway has no
+table for, and an application command is the same problem — a key and some bytes, whose meaning
+lives in the device's documentation and not in the gateway. Before it there was **no way to send an
+application command at all**, which is why the relay's `measure` could be built and not driven.
+
+---
+
+## I.21 A report is sized to the PROTOCOL's packet maximum, not the RADIO's
+
+**Status: open, found on hardware 2026-12-06.** A node builds a report up to
+`IOTDATA_MAX_PACKET_SIZE` (256). The E22-900T22 accepts 240 (`LORA_PACKET_SIZE_MAX`). A report that
+genuinely fills the frame is therefore built, queued, and refused by the driver:
+
+```
+diag: diagnostics report, 243 byte(s)                                   (the relay's own console)
+E device-e22900t22: lora_write(813): write: invalid length 248 (< 0 || > 240)
+W lora: TX - RESPONSE FAILED: ESP_ERR_INVALID_SIZE
+```
+
+**AND IT DOES NOT CONVERGE, which is what makes this more than a dropped frame.** The failed
+transmission is itself recorded as a diagnostic, so a DIAGNOSTICS dump with a real backlog generates
+records as fast as it sends them. Observed on relay f1b after 27 days of uptime: `reports=6464
+reports_failed=4780` inside ten minutes, the TX queue pinned at `q=7` (full), and record ids climbing
+(`42636` → `42688`) across consecutive dumps. **A node in this state answers nothing else** — every
+buffer is spoken for — so it reads from the far side exactly like a node that has gone deaf.
+
+This is what made `node.request/every_advertised_subject_answers` fail its last six subjects on
+2026-12-06: the walk asks each advertised subject in turn, `diag` is the fourth alphabetically, and
+everything after it timed out. The item reported "the inventory promises what the dispatch cannot
+build", which was the wrong diagnosis of a right failure — the dispatch was fine and the node was
+drowning.
+
+**Both node layers have it, by two different routes:**
+
+| | what it passes as the packet size | should be |
+|---|---|---|
+| `relay_node.h:546` | `buffer_room(st->pool, h)` — its own buffer, ~256 | the radio's limit |
+| `iotdata_gateway_node.h:907` | `IOTDATA_MAX_PACKET_SIZE` literally | the radio's limit |
+
+**The mechanism to fix it already exists and neither uses it.** `iotdata_node_packet_budget()` reads
+`n->cfg->packet_max` and exists for exactly this. Neither of these layers calls
+`iotdata_node_attach()`, so neither has a `cfg` — which is also why `iotdata_node_value_room()` takes
+a packet size as an argument in the first place. They are each passing the wrong argument to a
+function designed to be told the right one.
+
+**Why the gateway shows it less:** it publishes its own reports to MQTT and airs only DOWN frames,
+which are commands and small. The relay airs everything, so it meets the ceiling first.
+
+**What it needs, and why it is not fixed here.** The question is where a node layer learns its
+radio's limit, and that is a seam decision, not a clamp: `relay_node.h` must not learn the number
+from `LORA_PACKET_SIZE_MAX` leaking in through the application's include order, because that header
+declares a platform seam and would then know it is talking to an E22. The shape that fits what is
+already there is for the application to state its limit the way an attached node states `packet_max`.
+Picking a smaller number is the whole fix; picking where it comes from is the decision.
+
+**Note the 240 is the radio's CONFIGURED size**, not a constant of the part
+(`LORA_PACKET_SIZE_DEFAULT` is 240 and the driver supports others), so whatever carries it should
+carry the configured value rather than a compile-time maximum.
