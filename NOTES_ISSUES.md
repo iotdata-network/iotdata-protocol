@@ -10,119 +10,61 @@
 > Resolved entries move out: into the specification if the answer is a rule, into the code if the
 > answer is a guard. An entry that has been here a long time is a question nobody has needed to
 > answer yet, which is information too.
+>
+> **A RESOLVED ENTRY LEAVES A TOMBSTONE, NOT A HOLE** (convention set 2026-12-07, when six of them
+> were pruned and the doc lost a sixth of its length). Numbers here are cited from code comments --
+> `I.19` alone is named at fourteen sites -- so deleting an entry outright turns every one of those
+> into a pointer at nothing. A tombstone keeps the heading, the DECISION, and where the full
+> reasoning now lives; the argument that produced it goes to the code, which is where somebody about
+> to change it back will be standing.
 
 ---
 
-## I.1 The mesh beacon interval is a fleet-wide constant held on one node
+## Index
 
-**Status: RESOLVED 2026-09-28**, by option 3 below: the root states its cadence in the beacon and a
-relay derives its timeouts from what it heard. Kept here rather than deleted because the reasoning
-is the record of why the beacon carries a field that looks redundant, and why two config ids are
-retired. Raised 2026-09-28 while migrating gateway config to the shared tables.
-
-### What
-
-The root's beacon interval sets the cadence of the whole tree, and every relay's ageing constant is
-derived from it -- but the relays cannot see it, and nothing stops the two from disagreeing.
-
-A relay does not beacon on a timer. It rebroadcasts, once, when what it advertises changes:
-
-```c
-/* rebroadcast if our advertised beacon changed (first join / new gen / cost) */
-if (!was_joined || n->my_cost != old_cost || n->my_generation != old_gen)
-    mesh_transmit_beacon(n, now_ms);
-```
-
-That is the intended design and it is a good one: ONE CLOCK, at the root. The root beacons every
-`MESH_BEACON_INTERVAL_S` and bumps `generation`; the bump propagates down as each relay sees a newer
-generation and rebroadcasts once, jittered. N relays beaconing on N intervals would drift against
-each other and leave nobody able to say what the tree's refresh rate is.
-
-The consequence is that a peer's freshness is refreshed ONLY by beacons -- `mesh_peer_upsert()` is
-reached only from `mesh_on_beacon()` -- so the root's interval bounds how long a relay may wait
-before deciding its peers, and its parent, are gone.
-
-### The evidence
-
-The relay's defaults already encode the root's number, in comments, as assumptions:
-
-| constant | default | its own comment |
+| | | |
 |---|---|---|
-| `IOTDATA_CONFIG_MESH_PEER_TTL_MS` | 300000 | `/* ~5x a 60s beacon */` |
-| `IOTDATA_CONFIG_MESH_PARENT_TIMEOUT_MS` | 190000 | `/* ~3 missed 60s beacon rounds */` |
-| `IOTDATA_CONFIG_MESH_BEACON_INTERVAL_S` | 60 | the root's, and the "60s" both of the above mean |
+| I.1 | mesh beacon interval is a fleet-wide constant | **resolved** 2026-09-28 |
+| I.2 | DIAG is cargo inside FORWARD | open |
+| I.3 | a command over the air is never acknowledged | open |
+| I.4 | a node disowns its own broadcast, a relay hands it back | parked |
+| I.5 | a TLV's admissible length vs what a packet can carry | answered; the error WORDING is open |
+| I.6 | the protocol/application line in CONTROL's number space | open |
+| I.7 | a node states a receive window it does not keep | open |
+| I.8 | a retry needed a DISCRIMINATOR | **half resolved** 2026-12-07; the gateway still ignores its own verdict |
+| I.9 | no node states which TLV types it accepts | open |
+| I.10 | a platform rule is not in force on the relay until written twice | open -- and see I.19 for the first fix built to its shape |
+| I.11 | a diagnostics dump writes to the store it is reading | open |
+| I.12 | does a flash-backed store recover the pool a panic left behind | open, and the one with the most consequence |
+| I.13 | a station in a diagnostic record is decimal | open |
+| I.14 | `blackbox_filter_clear()` cleared the mode too | **resolved** 2026-12-07 |
+| I.15 | a station filter did not persist | **resolved** 2026-12-06 |
+| I.16 | `IOTDATA_NODE_DIAG_*` is both a macro and a wire value | open; the deadline is the second wire value |
+| I.17 | the platform's own module rows live in CONFIG | open, deliberately deferred |
+| I.18 | the cart window is a RECORDER action and is not the recorder | open, small |
+| I.19 | `NODE/RESET` advertised and implemented nowhere | **built** 2026-12-07 |
+| I.20 | `iotdata_node_control_init()` has no production caller | **resolved** 2026-12-07: kept and documented |
+| I.21 | a report is sized to the PROTOCOL's maximum, not the RADIO's | open -- direction decided, and the only entry here that has bricked a node |
+| I.22 | PARTIAL is sent but never reassembled | open, knowingly deferred |
+| I.23 | the station shared the settings block's version | **resolved** 2026-12-07 |
+| I.24 | REQUEST wants SETTINGS' class/form shape | agreed, sequenced after I.17 |
+| I.25 | the CONFIG `written` scope | **defect fixed** 2026-12-07; what the scope should BE is open |
+| I.26 | a CONTROL command carries no reply, so REFUSED is unobservable | **cheap half done** 2026-12-07; the reply is open |
+| I.27 | the cart's CONFIG block reaches nothing | **(2) and (3) resolved** 2026-12-07; the notify gap is open and wider than cart |
+| I.28 | the platform node layer's counters have no reader | open |
 
-Those hold at the defaults. They are also all three SETTABLE, independently, on different machines.
-Set the root to `mesh-beacon-interval-s = 600` and leave the relays alone: every relay drops its
-parent at 190s, drops its peers at 300s, goes orphan, and re-joins when the next generation arrives
--- a fleet-wide flap every ten minutes, caused by one number on one box, with nothing in any log
-saying the two are related.
+---
 
-### Why nothing catches it
+## I.1 The mesh beacon interval is a fleet-wide constant held on one node — **RESOLVED 2026-09-28**
 
-The config framework's cross-entry validation (`iotdata_config_update_peek()`) reads the LOCAL
-table. These rows are not in one table and never will be: `MESH_BEACON_INTERVAL_S` is in the
-gateway's, `MESH_PEER_TTL_MS` and `MESH_PARENT_TIMEOUT_MS` are in each relay's. The relationship is
-between machines, so no validator can express it and no single node can refuse the write.
+By **option 3**: the root STATES its cadence in the beacon rather than every node compiling the same
+constant, and a relay derives its own tolerance from that. Stating the interval rather than a derived
+timeout was the deliberate part — the root knows its cadence, the relay knows its tolerance, and the
+relay is left with something it can take apart rather than an answer it must accept.
 
-Nor can a relay infer it. It sees beacons arrive, but "slower than I expected" and "my parent is
-gone" are the same observation -- which is exactly the condition being mis-detected.
+Reasoning retired from this doc 2026-12-07; it lives at the beacon's own definition.
 
-### What the options look like
-
-1. **Say the rule and leave it to the operator.** Document the ratio (`peer_ttl > 3 x beacon
-   interval`, say) in Appendix G and stop. Cheapest; relies on whoever changes the number reading
-   the right paragraph.
-2. **Bound the root's row.** Cap `MESH_BEACON_INTERVAL_S` at something the shipped relay defaults
-   survive. Enforceable locally, but it caps the fleet from one node's table and is wrong the moment
-   a deployment tunes its relays differently.
-3. **Put it in the beacon.** The root already advertises `generation`, `cost` and `flags`; it could
-   advertise its interval, and a relay could derive its own timeouts from what it actually hears
-   rather than from a constant. This makes the coupling explicit and self-correcting, and it is the
-   only option that survives a mixed fleet -- but it is a wire-format change.
-4. **Make the relay's timeouts adaptive.** Measure the observed inter-beacon interval and scale the
-   timeouts off the measurement. No wire change; harder to reason about, and wrong for the first
-   few rounds after a join.
-
-### What was done
-
-**Option 3.** Stating the interval rather than a derived timeout was the deliberate choice: the root
-knows its cadence, the relay knows its own tolerance, and the relay is left with something it can
-take apart rather than an answer it must accept.
-
-- **The wire.** `BEACON` gains `interval_s` (u16 seconds) at bytes 9-10, so 9 bytes becomes 11, and
-  the field is MANDATORY: every beacon carries it, and a frame short of 11 bytes is not a beacon.
-  It was built optional-by-length first, so a pre-interval root and a new relay could interoperate
-  without a flag day. That is the right instinct for a deployed protocol and the wrong one for this
-  one, which is still in development with nothing in the field that cannot be reflashed: optional
-  buys a compatibility nobody needs and charges for it for ever, in a format where "is the cadence
-  stated?" becomes a question every reader keeps having to ask. Mandatory puts the tree's clock in
-  every frame and narrows `interval_s = 0` to one honest meaning -- the SENDER does not know it
-  either, being a relay that has joined but not yet heard a beacon of its own.
-- **The relay's rows became ROUND COUNTS.** `MESH_PEER_TTL_MS` and `MESH_PARENT_TIMEOUT_MS` become
-  `MESH_PEER_TTL_ROUNDS` and `MESH_PARENT_MISS_ROUNDS`, keeping their ids (0x042, 0x050). A round
-  was always the unit these numbers meant; their old comments said so in words ("~3 missed 60s
-  beacon rounds") while their values said milliseconds. Being relative is what makes the
-  inconsistency impossible rather than merely unlikely, and the min/max validator between them is
-  now checkable locally for the right reason: both sides live on the same node.
-
-  Keeping the ids is a deliberate exception to never-reuse, recorded in `iotdata_node_config_mesh.h`
-  beside the rule. Same meaning, different unit and width, so a stale cached name->id map would read
-  a live value and be wrong about it -- which is the thing burning an id prevents. It is safe only
-  while nothing deployed can be confused by it, which is true today and will not always be.
-- **A relay rebroadcasting a beacon carries the interval down**, so a node three hops out ages
-  against the same clock as one at the top.
-- **The fallback is the build's assumption**, used only until the first beacon arrives -- which is
-  also the only window in which a relay has no peers to expire and no parent to lose.
-
-**Changing the interval is safe**, which was not obvious and is the reason the design works: the
-root advertises the new value on a beacon that is still due on the OLD schedule, so every relay has
-widened its timeouts before the longer gap begins.
-
-**What it would have cost.** A deployment slowing the beacon to save air time -- the obvious thing
-to do on a busy 2.4kbps channel, and the only reason anyone would touch the number -- would have
-orphaned every relay in the tree once per round, indefinitely, with nothing in any log connecting
-the two settings.
+---
 
 ## I.2 DIAG is cargo inside FORWARD rather than a peer of it
 
@@ -854,52 +796,43 @@ field is a codec feature the module does not have, and adding one touches every 
 carries a station (`ND`, `FRX`, `FTX`) plus the JS reader. Worth deciding before anyone reads a dump
 in anger.
 
-## I.14 `blackbox_filter_clear()` turns filtering off as well as emptying the list
+## I.14 `blackbox_filter_clear()` turns filtering off as well as emptying the list — **RESOLVED 2026-12-07**
 
-**Status: OPEN** (doc/node.md finding 33, found 2026-12-03 by the first suite ever to drive the
-filter). `clear` is not "clear the list", it is "clear the filter":
-`h->filter.count = 0; h->filter.mode = BLACKBOX_FILTER_OFF`. So the obvious way to swap one filter
-for another records EVERYTHING:
+**`clear` empties the LIST and leaves the MODE.** A caller that wants filtering off says
+`_mode(OFF)`, which the console already offers beside it. The old behaviour made the obvious
+swap-one-filter-for-another — `mode(INCLUDE)`, `clear`, `add` — record EVERYTHING, which fails in
+the direction that fills the ring and is I.11's dump margin going to zero by a second route.
 
-```c
-blackbox_filter_mode(&h, BLACKBOX_FILTER_INCLUDE);   /* only frames, please */
-blackbox_filter_clear(&h);                           /* forget the old tags */
-blackbox_filter_add(&h, "FRX");
-```
+**One new state came with it and is decided the fail-safe way:** a mode set over an EMPTY list
+records everything rather than nothing. Read arithmetically `INCLUDE` with nothing listed means
+*record none of it*, which would stop the recorder dead — and a flight recorder that stops silently
+is the one failure you discover when you need the records. It is also the state the swap sequence
+passes THROUGH. This keeps `clear`'s observable behaviour exactly what it was, so the change is a
+pure fix rather than a fix carrying a new way to lose data.
 
-Kept as an assertion rather than quietly reordered, because it fails in the direction that fills the
-ring: a relay told to capture only frames would instead capture the lot and evict them -- and on a
-busy site that is I.11's margin going to zero as well.
+Pinned in `blackbox/test/test_blackbox.c` (the mode survives, an empty list records, the first tag
+bites) and in `test_node_diagnostics_records.c` (the swap keeps the frame and turns the ND away;
+pre-fix both went in). Full reasoning at `blackbox_filter_clear` and `blackbox__filter_pass`.
 
-**The decision:** either the mode goes on after the clear, always, and the API says so; or `clear`
-leaves the mode alone and a caller who wants filtering off says so. The bench case for deciding it is
-`diag filter` at a busy site, and it is adjacent to the filter-persistence question in I.15.
+---
 
 ## I.15 A station filter does not persist, and is not part of SETTINGS — **RESOLVED 2026-12-06**
 
-**Status: OPEN, and it blocks the CONTROL system tests** (doc/node.md finding 28(c), audited
-2026-12-03). There is no mention of `filter` anywhere in `iotdata_node_settings.h`: the table is RAM
-only. So an operator's policy -- the one thing in that module that is a DECISION rather than an
-observation, as its own header says -- evaporates on the next restart and every blocked station is
-re-admitted silently.
+The filter policy is SETTINGS key `FILTER` (0x03), persisted in the settings state block (version
+4 -> 5), each row addressed by an index whose top bit is the manual/auto split. `FILTERS_UPDATE` and
+`FILTERS_CLEAR` are retired: a write is not a verb. See `NOTES_NODE.md` §2b "The filter policy".
+Accepted consequence: `reset defaults` now clears operator policy, as it clears the station's
+schedule — and see I.19, which makes that scope real.
 
-The stations table forgetting what it HEARD is correct; the filter forgetting what it was TOLD is a
-choice nobody has made explicitly. And it is not only persistence: a test that sets a filter, reboots
-the node and asserts the filter is still there is also the test that says what a reset MEANS for
-operator policy, which is the same question for diagnostics' filter (I.14) and for anything else the
-operator sets at run time rather than in configuration.
+**IT DOES NOT RESOLVE I.14, AND THIS ENTRY CLAIMED IT DID UNTIL 2026-12-07.** The two are different
+filters in different modules: this one is the node's STATION filter (`filter_*`, in
+`iotdata_node_stations.h`); I.14 is the recorder's TAG filter (`blackbox_filter_*`, in the
+`iotdata-depend/blackbox` submodule). Nothing done here touched a line of blackbox. The word
+*filter* doing duty for both is the whole of how it happened. Kept in this tombstone because a false
+resolved-by cross-reference is read once and makes a live defect invisible — strictly worse than no
+cross-reference at all.
 
-**The decision:** does a filter belong in the state block -- where `settings_commit` already flushes
-and the version guard already exists -- or is fail-open-on-reboot the intended policy and the
-documentation should say so? Until it is decided, a system test cannot assert either behaviour
-without pinning whichever one the code happens to have.
-
-**RESOLVED 2026-12-06.** The filter policy is SETTINGS key `FILTER` (0x03), persisted in the
-settings state block (version 4 -> 5), with each row addressed by an index whose top bit is the
-manual/auto split. `FILTERS_UPDATE` and `FILTERS_CLEAR` are retired: a write is not a verb. See
-NOTES_NODE.md §2b "The filter policy". This also resolves I.14's swap-one-filter-for-another trap,
-because a row is now addressed and can be re-pointed. The consequence, accepted deliberately: `reset
-defaults` now clears operator policy, the same way it clears the station id and the schedule.
+---
 
 ## I.16 Two families, one prefix: `IOTDATA_NODE_DIAG_*` is both a macro and a wire value
 
@@ -1075,80 +1008,69 @@ at 0x80+ (which is arguably where it belongs, the cart being one deployment's ha
 anything this protocol defines). The third is the tidiest reading of principle (a) and the one to
 prefer unless the window generalises.
 
-## I.19 `NODE/RESET` is declared, advertised, and implemented nowhere
+## I.19 `NODE/RESET` is declared, advertised, and implemented nowhere — **BUILT 2026-12-07**
 
-`IOTDATA_NODE_ACTION_NODE_RESET` (0x01) has existed since the NODE subsystem did, with a documented
-argument shape — *"args: identity token, then RESET_*"* — and two values, `RESET_FACTORY` (wipe
-everything) and `RESET_DEFAULTS` (configuration back to defaults).
+Advertised in the one shared `node_actions[]` since the NODE subsystem existed, and implemented on
+no layer: a manager reading a node's inventory was told it could be reset, and the frame asking was
+counted as a command and did nothing. The three reserved decisions, now made:
 
-**Nothing implements it.** A grep over the whole tree finds the three `#define`s, one appearance in
-`iotdata_node_control.h`'s `node_actions[]` — which is the list a node ADVERTISES in its CONTROL
-report — and no handler on any node. The relay's `relay_action_node()` does not case it, the
-gateway's `ctrl_action_node()` does not, and `iotdata_node_process_control()` services REBOOT and
-ROLLBACK itself and passes everything else to the app hook, which no app claims.
+1. **The identity token is the node's own station id** (u16, first in the args) — the one fact a
+   BROADCAST cannot carry, which is its whole job, since `addressed_to()` admits a broadcast as
+   readily as a directed frame. Not a secret and not pretending to be one: it guards against
+   BREADTH and ACCIDENT, never an attacker. A node with no station of its own refuses.
+2. **The station id survives both scopes**, narrowing "wipe everything" deliberately: losing it
+   costs a site visit, and a command sent from a warm room must not create a job that needs a van.
+   `DEFAULTS` is settings + config; `FACTORY` adds whatever the application owns (on the relay, its
+   content store and its recorder), through the `reset(scope)` hook.
+3. **It always reboots and nothing goes out first**, reusing CONFIG's deferred `FLAG_REBOOT` flag,
+   so every subsystem is re-initialised from the defaulted values instead of running on what it read
+   at startup — I.27's one-row disagreement, avoided across the whole node.
 
-So a manager that reads a node's command inventory is told the node can be reset, and a frame that
-asks it to is counted as a command and does nothing. That is worse than the action not existing: the
-inventory is the one thing a manager has no way to check against.
+**The app hook runs AFTER the platform's clears** (Matt, 2026-12-06), on an already-defaulted node;
+`config_reset()` is its own seam beside `config_apply` because the table is a compile-time X-macro
+and the datastore is the application's.
 
-**It was found while doing the filter move** (2026-12-06), because the filter policy becoming a
-SETTING makes RESET load-bearing in a way it was not before: operator policy now persists, so
-"configuration back to defaults" now has filters in its scope, and §2b's settings section says so.
+**AND THE POLICY IS WRITTEN AS FREE FUNCTIONS, which is this entry's other outcome.** Three layers
+service NODE verbs — the platform runtime, `relay_node.h`, `iotdata_gateway_node.h` — each with its
+own state struct, so a method on `iotdata_node_t` would have made this **I.10's sixth instance**.
+`iotdata_node_reset_check()` is pure and `iotdata_node_reset_apply()` takes the plain handles all
+three already have: a layer supplies its plumbing and *cannot* supply its own policy. That is the
+shape I.10 names as its fix and the first thing built to it — worth copying, and worth measuring
+I.10 against.
 
-**What it needs, and why it is not done here.** Three decisions, none of them mechanical:
+Proved on relay f1b: a token of `0x57D` sent to `0xF1B` gave `rx=1 commands=0 refused=1` and no
+reboot; `node-reset-factory 0xF1B` put config row `0x83` back from 3600 to its 1800 default, the
+`diagnostics` settings rule from `on-period 99m` back to `never`, the recorder from 13989 records to
+19, left the station answering on `from/F1B`, and rebooted (`reset=software`). The refusal is
+readable at all only because of I.26's cheap half, done the same day. Thirteen assertions in
+`test_node_runtime.c`; the token check and the station-survives claim both verified by mutation.
 
-1. **The identity token.** The argument exists to stop a broadcast frame resetting a whole site, and
-   its shape was never pinned down. The obvious candidate is the node's own station id — a sender
-   must know *which* node it is resetting, which a broadcast by definition does not — but "obvious"
-   is not the same as decided, and a guard that is easy to satisfy by accident is not a guard.
-2. **What each value actually clears.** `RESET_DEFAULTS` is the settings block and the config table.
-   `RESET_FACTORY` is "wipe everything", which has to say whether it includes the station id (losing
-   it costs a site visit, which is the whole argument of the state-version note in
-   `iotdata_node_settings.h`), the content store, and the recorder.
-3. **Whether it reboots**, and whether the report goes out first.
-
-**The app hook is decided already.** Matt, 2026-12-06: *"somehow the node platform api needs to have
-a way that the app can register a callback hook which is 'reset', as the app might want to do some
-activities as well as clear out config data."* And its ordering: the platform clears settings and
-config first, **then** calls the app's hook, so the app acts on a defaulted state rather than racing
-the clears. That hook is NOT added yet, deliberately — a callback with no caller is dead code, and
-its caller is the reset this entry is about.
-
+Full reasoning at `iotdata_node_reset_check` / `_apply` in `iotdata_node_runtime.h`.
 
 ---
 
-## I.20 `iotdata_node_control_init()` has no production caller
+## I.20 `iotdata_node_control_init()` has no production caller — **RESOLVED 2026-12-07: kept and documented**
 
-**Status: open, noted 2026-12-06.** The hook by which a device adds its own *named* command to the
-control vocabulary — the table the gateway resolves a manager's word against — is called from
-exactly one place in the tree: `test_node_control.c`. No application uses it.
+A device *should* be able to name its own verb, so the hook is right and the gap was that nothing
+documented it. What the documentation had to say is also what explains the absence of callers, and it
+is not "nobody needed one" — **a name must be known by whoever TYPES it, and that is three
+registrations**: the device (so its own console resolves the word), the GATEWAY's C resolver (the
+same table in a binary with no business knowing one device's private keys), and the control tool's
+separate JS table (which `control/ make check` guards and cannot invent an entry for a word it has
+never heard of).
 
-This is the same shape as [I.19](#i19), found the same day and worth keeping separate from it because
-the remedy differs. I.19 is a command that is advertised and does nothing. This is a mechanism that
-works and nothing reaches for.
+So `ctrl-send <key>=<hex>` is the road every application command takes and should keep taking: a key
+and some bytes need no vocabulary anywhere. The NAME earns its three registrations only for a verb
+an operator types often enough to resent spelling in hex.
 
-**Why nothing reaches for it, which is the actual question.** It extends the vocabulary that resolves
-a *name* to a `(subject, action)` pair, and after 2026-12-06 that vocabulary is the **platform's**:
-every word in it travels as REQUEST, and an application's commands are CONTROL keys with no subject
-and no action. So a device adding a named verb is adding it to the platform's space — which is
-exactly what a *subsystem* extension is for and exactly what an *application command* is not. The
-two things that might have called it both want something else:
+**One thing the reading turned up:** `_REQ` and `_CMD` are `#undef`'d after the built-in table and
+`_APP` is not — which looks like an oversight and is load-bearing, since `_APP(key)` is how an
+application spells its own entry. It had no user at all, so a tidy-up folding three macros into one
+block would have removed the only documented way to name an application verb with nothing failing.
+`test_node_control.c` now registers an `_APP`-spelled entry, so the recipe is compiled and the macro
+has a guard.
 
-- the relay's `measure` is an application key, so it goes through `control_app` and needs no name on
-  the node at all (`ctrl-send 0x00=03` carries the key itself);
-- a device that genuinely extends a subsystem passes its pairs in `iotdata_node_control_report_t`,
-  which is how the mesh's verbs already reach the inventory.
-
-**So the decision is probably to delete it**, and the reason to write it down rather than do it is
-that deleting a hook is a statement that no device will ever name its own verb — which touches the
-unbuilt project-template work, and `NOTES_NODE.md` §3.4. If a device
-*should* be able to name a verb, the hook is right and the gap is that nothing documents it.
-
-**What exists in the meantime.** `ctrl-send <key>=<hex>` (2026-12-06) is the one road to the CONTROL
-TLV, and it needs no vocabulary by design: `conf-set` already writes CONFIG rows this gateway has no
-table for, and an application command is the same problem — a key and some bytes, whose meaning
-lives in the device's documentation and not in the gateway. Before it there was **no way to send an
-application command at all**, which is why the relay's `measure` could be built and not driven.
+Full reasoning at `iotdata_node_control_init()` and this file's banner in `iotdata_node_control.h`.
 
 ---
 
@@ -1251,87 +1173,33 @@ that makes this not-now rather than small: a stage that never completes has to b
 half-written block sits in RAM until some unrelated write commits it, which is a worse failure than
 the piecewise application it was meant to prevent.
 
-## I.23 The station shares the settings block's version, so every layout change re-commissions the node
+## I.23 The station shares the settings block's version, so every layout change re-commissions the node — **RESOLVED 2026-12-07**
 
-**Status: RESOLVED 2026-12-07, and resolved more generally than it was raised.** (Noted in
-`iotdata_node_settings.h` on 2026-12-06 and deferred there; promoted to an issue the same day when
-I.17's design made the next version bump certain; built the next day as the first step of that
-design.)
+`iotdata_node_settings_attach_as()` matches a saved block on tag, version AND size, so any layout
+change defaulted every field — including the station, the one field that cannot be re-derived: *"a
+commissioned node needs commissioning again. That is a visit."* I.17's lift changes that layout by
+construction, so it would have cost a visit per node for a change the station has nothing to do with.
 
-**The facts.** `iotdata_node_settings_attach_as()` matches a saved block on **tag, version and size**,
-so any change to `iotdata_node_settings_t`'s layout invalidates the whole block and every field in it
-returns to its default. `IOTDATA_NODE_SETTINGS_STATE_VERSION` is already at 5. The station is in that
-block, and the station is the one field that cannot be re-derived: *"a commissioned node needs
-commissioning again. That is a visit."*
+**Solved more generally than it was raised.** The header proposed a state block of the station's own
+under its own tag, which would have worked in three lines. Matt's call (2026-12-07): *"part of this
+unit/system test and design work for settings can now implement the upgrade state mechanism for
+station id. in future, we might do the same for other fields as well (it's really common in firmware
+upgrade), and now we can show the way with the station id on how the mechanism works."* Right,
+because a block that must never lose one field is not a peculiarity of SETTINGS, and the
+separate-tag trick only ever rescues the one field somebody thought of in advance.
 
-**Why it blocks I.17.** Lifting the platform's rows into a nested SETTINGS tree changes that layout by
-construction. Done as written, the lift costs a re-commission of every node on the bench and a site
-visit for every node in the field -- paid not for the station's sake but for a change the station has
-nothing to do with.
+So `iotdata_node_state.h` gained an optional per-block **upgrade function**
+(`iotdata_node_state_insert_upgrade`), called when the TAG matches and the stored VERSION is older
+than this build's: handed the stored bytes and a block already holding this build's defaults, it
+carries across what is worth carrying, and the block reports as `upgraded` rather than `restored`.
+Policy, each clause a way to lose something: OLDER ONLY (a newer stored version is unreadable and
+defaults); AN EQUAL VERSION WITH A DIFFERENT SIZE IS A BUILD MISTAKE, not a migration, and defaults;
+and ONLY A FIELD AT A PINNED OFFSET CAN BE CARRIED, so `iotdata_node_settings.h` static-asserts the
+station at offset 0.
 
-**The fix, which the header already names.** The station belongs in a state block of its OWN, under
-its own tag and a version of **1**, *"so that no future layout change here can ever cost that visit
-again."* It is the one field whose loss costs a visit and the one field that will never change shape.
+Full reasoning at `iotdata_node_state_insert_upgrade` in `iotdata_node_state.h`.
 
-**So the order is forced:** split the station out first, as its own small and separately reviewable
-change, and only then regroup. Done in that order the regrouping's version bump costs nothing but
-defaults, which are re-derivable. Done in the other order it costs a visit, once, for nothing.
-
-**WHAT WAS BUILT, AND WHY IT IS NOT THE FIX THIS ENTRY ASKED FOR.** The header's own note proposed
-giving the station a state block of its own, under its own tag and a version of 1. That would have
-worked and would have been three lines. Matt's call was to solve the general problem instead:
-*"part of this unit/system test and design work for settings can now implement the upgrade state
-mechanism for station id. in future, we might do the same for other fields as well (it's really
-common in firmware upgrade), and now we can show the way with the station id on how the mechanism
-works."* Which is right -- a block that must never lose one field is not a peculiarity of SETTINGS,
-and the separate-tag trick only ever rescues the one field somebody thought of in advance.
-
-So `iotdata_node_state.h` gained an optional **upgrade function** per block
-(`iotdata_node_state_insert_upgrade`), called when the TAG matches and the stored VERSION is OLDER
-than this build's. It is handed the stored bytes and a block already holding this build's defaults,
-and carries across what is worth carrying. The block is then `upgraded` rather than `restored` --
-a distinct state, with its own counter, reported on the boot line beside `restored` and `defaulted`.
-
-**The policy, and every clause of it is a way to lose something.** OLDER ONLY: a stored version
-newer than ours is unreadable by construction and defaults, as a downgrade always did. AN EQUAL
-VERSION WITH A DIFFERENT SIZE IS A BUILD MISTAKE, not a migration -- the version says the meaning
-did not change, so the size says somebody moved the struct and forgot to bump; it defaults. ONLY A
-FIELD AT A PINNED OFFSET CAN BE CARRIED, because there is no old struct to read through and must not
-be -- so `iotdata_node_settings.h` now carries a static assertion that the station is at offset 0
-and is a `uint16_t`. It has been the first field in every revision this tree has shipped; the
-assertion is what stops that being luck. WHAT COMES ACROSS IS STILL CHECKED: a station of 0 was
-never commissioned and one above `IOTDATA_STATION_ASSIGNABLE_MAX` is not an identity, and in both
-cases the default stands -- a node wearing somebody else's station is worse off than one that needs
-re-commissioning, because it would answer to it. AND THE IMAGE IS REWRITTEN: an upgrade marks the
-store dirty so the tick replaces the old record, and until it does the upgrade runs again every
-boot, which is why it must be idempotent.
-
-**Tested both ways.** `test_node_state.c` covers the mechanism on its own terms -- the upgrade runs
-once, is told which version and how many bytes it is reading, is idempotent across reboots, becomes
-an ordinary restore once the image is rewritten, and is NOT called for a newer version, for an equal
-version with a changed size, or for a block that registered no upgrade function at all.
-`test_node_settings.c` drives it through the real attach path with the real tag, version and struct:
-an older block of a different shape yields the station and nothing else (its filler is `0xAA`, so a
-schedule or filter row carrying any of it would be visible), and an implausible station is refused
-and counted as defaulted rather than as a successful upgrade.
-
-**The hardware proof arrives free with the regrouping.** Every app already prints
-`iotdata_node_state_str()` at boot, which now carries `upgraded=`. So when I.17's lift bumps
-`IOTDATA_NODE_SETTINGS_STATE_VERSION` -- and it will, from a flat struct to a record image, which is
-a storage-shape change and not merely a layout one -- the relay's own boot line is the assertion:
-`upgraded=1`, and a station that is still F1B. Nothing has to be invented to test it, and faking a
-version bump now to test it early would have tested the fake.
-
-**Still outstanding from the same family, and part of the lift rather than this entry:** the CONFIG
-image's format marker (`IOTDATA_NODE_CONFIG_IMAGE_MAGIC`, `0xC0`) must go to `0xC1` when the row ids
-are renumbered, or an old image's records match new ids and load plausible wrong values in silence.
-
-**Related.** The CONFIG image has the same hazard and already handles it: a leading format marker
-(`IOTDATA_NODE_CONFIG_IMAGE_MAGIC`, `0xC0`) whose comment says *"Bump the marker for the next format
-change, and an old image is then refused by construction rather than by arithmetic that happens to
-work out."* The regrouping renumbers every row id, so an old image's records would match new ids and
-load plausible wrong values silently. **Bumping that marker to 0xC1 is part of the lift, not an
-afterthought.**
+---
 
 ## I.24 REQUEST should take the same class/form shape as SETTINGS, and its action space already says so
 
@@ -1417,7 +1285,15 @@ gaps. They are one fact: the only party the answer can inform is the manager tha
 write, and that manager already knows what it sent. A scope with no possible consumer is not
 under-used, it is mis-specified.
 
-**AND ONE DEFECT THAT STANDS WHATEVER IS DECIDED.** The flag is set BEFORE the commit:
+**AND ONE DEFECT THAT STOOD WHATEVER WAS DECIDED -- FIXED 2026-12-07.** `apply` no longer marks as
+it walks; it copies `u.touched[]` after a successful commit, and since commit already narrows that
+from "the update named it" to "and it actually moved", the answer came out better than the patch
+aimed for: a row written with the value it already held is NAMED by the frame and is not WRITTEN by
+it, and now says so. A wholly refused write leaves the scope empty. Confirmed on relay f1b -- a
+no-op write replied `{"rows":[]}` and a real one replied `{"rows":[{"id":131,"value":"0E11"}]}`.
+Two unit assertions, both verified by reintroducing the defect. **The SCOPE QUESTION BELOW IS STILL
+OPEN**, which is why this entry stays: the fix only stopped the present answer being false. What
+was wrong:
 
 ```c
 if (i >= 0) {
@@ -1510,12 +1386,36 @@ saying it is off while the rail still comes up on schedule. Either the rows need
 re-applies the config to the live machine, or they need `FLAG_REBOOT` so the node restarts and the
 disagreement cannot exist -- and (2) is the same question.
 
-**(2) `CART_ENABLE` IS `FLAG_NONE` WHILE `DDUP_ENABLE` IS `FLAG_REBOOT`.** Two comparable
-enable-a-subsystem booleans in two sibling config blocks, and they disagree about whether turning the
-subsystem on mid-flight is safe. One of them is wrong. `ddup`'s choice looks like the considered one
-(a transport cannot be brought up half-configured), and the cart's has the same shape: `cart_init()`
-is called once at startup with the pin and the full config. Deciding this settles (1) for free --
-with `FLAG_REBOOT` the notify stub becomes harmless rather than misleading.
+**(2) `CART_ENABLE` WAS `FLAG_NONE` WHILE `DDUP_ENABLE` IS `FLAG_REBOOT` -- RESOLVED 2026-12-07.**
+Two comparable enable-a-subsystem booleans in two sibling config blocks, disagreeing about whether
+turning the subsystem on mid-flight is safe. One of them was wrong. `ddup`'s was the considered one
+(a transport cannot be brought up half-configured) and the cart has the same shape: `cart_init()` is
+called once at startup with the pin and the full config and never again. **`CART_ENABLE` is
+`FLAG_REBOOT` now**, which makes the row and the behaviour unable to disagree rather than merely
+unlikely to, and turns the notify stub from misleading into harmless for the one row where the
+disagreement was sharp.
+
+**AND IT WAS NOT TWO ROWS, IT WAS THREE -- the invariant written to pin the fix found the third.**
+`MESH_ENABLE` is `FLAG_REBOOT` as well, so the convention already held two ways out of three and the
+cart was the lone outlier, which settles the question more firmly than the pair did: there was no
+"one of them is wrong" to adjudicate, there was a convention and a row that had missed it.
+`test_node_config_blocks.c` now asserts that **every row whose name ends `_ENABLE` carries the same
+flags as every other**, which is the relationship rather than a literal -- so the next block to grow
+an enable row is held to the convention with no edit, and a deliberate change of mind has to move
+them together. That test is also the only place in the tree where the question can be asked: no
+config block includes another, so neither header can see its sibling's flags, and that file is the
+single translation unit that composes them all.
+
+> **AND (1) IS WIDER THAN THIS ENTRY CLAIMED, found while making the change.** The text below reads
+> as though the relay had failed to override a hook that works elsewhere. It has not: both
+> `IOTDATA_NODE_CONFIG_CART_NOTIFY` and `IOTDATA_NODE_CONFIG_DDUP_NOTIFY` default to a `return
+> false` stub, and **no application overrides either of them** -- the gateway does not override
+> ddup's any more than the relay overrides cart's. So `DDUP_PORT`, `DDUP_PEERS`, `DDUP_DELAY_MS` and
+> `DDUP_HOLD_MS` are in exactly the position the remaining seven cart rows are: accepted, persisted,
+> reported, and never told to the running subsystem. ddup is therefore the right example for the
+> ENABLE row and NOT the counter-example for the rest; the notify gap is a property of how these
+> config blocks were written, not of one application's oversight. Whatever answers it should answer
+> both blocks at once, and that is the part still open here.
 
 **(3) A DOCUMENTATION ERROR, FIXED 2026-12-07 ON SIGHT, recorded because of what it suggests.** The
 header's own banner claimed the block was `0x0D0-0x0DF` while the eight ids are `0x58..0x5F`. A
@@ -1526,3 +1426,43 @@ was harmless is that nobody has written these rows -- see also the `0x001..0x005
 **AND THE CART IS UNOBSERVABLE EITHER WAY**, which is why no test closes this: cart state appears in
 no STATUS group and on no console line, so even a correct write could not be confirmed from outside.
 That is the same shape as **I.26** and probably wants the same answer.
+
+## I.28 -- the platform node layer's counters are readable on no node but the relay
+
+RAISED 2026-12-07, while adding `refused` to the relay's console stat line for I.26's cheap half.
+Looking for the same line on a sensor found that there is no such line, and then that there is no
+reader of any kind.
+
+**THE EVIDENCE, which is a grep for each counter's name.** `iotdata_node_runtime.h:374,378` declares
+seven: `stat_rx`, `stat_requests`, `stat_reports`, `stat_commands`, `stat_unknown`, `stat_windows`,
+`stat_refused`. Every one is incremented. **None is printed, published, or asserted anywhere.** The
+platform console's `stat` verb (`iotdata_node_console.h:298`) reports *"device uptime, reset reason,
+heap"* and never touches the node layer; no STATUS group carries them; no test reads them.
+
+`stat_windows` is the clearest case because it has no counterpart anywhere: incremented at
+`runtime.h:716` and that is the only other mention of it in the tree. It is also the one a
+duty-cycled node most wants -- how many receive windows this node has actually opened -- which is
+why the answer here is not to delete it.
+
+**THE RELAY IS THE EXCEPTION AND THAT IS THE POINT.** `relay_node.h:150,159` declares its own
+parallel set and `app_console.h`'s `node stat` prints it, which is why `reports_failed` was readable
+on the bench when I.21 was being chased and why `refused` could be added there in one line today. So
+this is **I.10's shape exactly** -- a platform fact that is not in force until somebody writes it a
+second time in the relay -- and it is the fourth instance of that pattern rather than a new one.
+
+**WHAT IT COSTS.** Every app on the platform runtime (sensor, simulator, survey) is a node whose
+own account of what it received, answered, refused and ignored cannot be obtained by any means: not
+over the air, not at its console, not by a test. On a sensor that is precisely the gap I.26 is about
+-- `test_16`'s refusal item has to grep the serial log for an `ESP_LOGW` the application prints,
+because the counter that knows the answer is unreachable. A log line is evidence; a counter is a
+denominator, and only one of them survives a log level change.
+
+**THE SHAPE OF THE FIX, which is why this is an entry and not a patch.** The counters live in the
+`iotdata_node_t` the app owns, and the platform console's built-ins take no node handle, so the verb
+needs the registration pattern the subject consoles already use -- an `attach` that takes the node,
+plus an `IOTDATA_NODE_..._CONSOLE_COMMAND` macro the app adds to its table, the way `report`, `conf`
+and `sett` are done. With a `*_str` formatter in the runtime beside the struct, per the platform
+seam contract (a node header returns facts and never logs). That is three files and a line in each
+application, plus a flash of all four firmwares -- small, but not a one-liner, and it should land
+with I.26's STATUS field rather than before it, since both answer the same question and the field is
+the one that reaches a manager.
