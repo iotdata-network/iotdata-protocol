@@ -17,6 +17,17 @@
 > into a pointer at nothing. A tombstone keeps the heading, the DECISION, and where the full
 > reasoning now lives; the argument that produced it goes to the code, which is where somebody about
 > to change it back will be standing.
+>
+> **THIS DOC IS FOR THE SYSTEM, NOT FOR THE LOOP WE WORK IN.** Things that cost time rather than
+> correctness -- a gate you have to assemble from memory, a staleness check that restages the whole
+> bench over a comment, a flash that cannot be distinguished from one that did not finish -- live in
+> `iotdata-testing/doc/friction.md` as `P.n`, with what each one actually cost on the day it cost
+> it. Keep them out of here: an entry whose answer is "write a Makefile target" is not a decision.
+>
+> **AGREED ORDER (2026-12-07):** I.26's STATUS field together with I.28's counter reader, then
+> **I.16**, then **I.12**. I.29 and I.18 are each a one-line fix behind a decision Matt has not
+> made yet, so they are available whenever that decision is; I.30 is a day old and changes the
+> pacing path.
 
 ---
 
@@ -49,9 +60,9 @@
 | I.23 | the station shared the settings block's version | **resolved** 2026-12-07 |
 | I.24 | REQUEST wants SETTINGS' class/form shape | agreed, sequenced after I.17 |
 | I.25 | the CONFIG `written` scope | **defect fixed** 2026-12-07; what the scope should BE is open |
-| I.26 | a CONTROL command carries no reply, so REFUSED is unobservable | **cheap half done** 2026-12-07; the reply is open |
+| I.26 | a CONTROL command carries no reply, so REFUSED is unobservable | **BOTH cheap halves done** 2026-12-07 (console line, then the STATUS field); the REPLY is open |
 | I.27 | the cart's CONFIG block reaches nothing | **(2) and (3) resolved** 2026-12-07; the notify gap is open and wider than cart |
-| I.28 | the platform node layer's counters have no reader | open |
+| I.28 | the platform node layer's counters have no reader | **resolved** 2026-12-07 -- an accessor + a `node stat` in the relay's own spelling; EIGHT counters, not the seven this entry listed |
 | I.29 | an absent numeric column reaches a JSON reader as `0` | open, and it is the C decoder's own hardened case unhardened |
 | I.30 | a node mid-dump is DEAF -- the pump never pauses for the queue, so a clear cannot reach it; plus nothing caps the store by records | open 2026-12-07 -- found by a suite item that read as a broken clear |
 
@@ -1447,6 +1458,25 @@ field and closes the bench case completely: a test could then assert `refused` m
 is a positive claim about the result. It says nothing to an operator in the field at the moment they
 act, but it makes the behaviour testable, and it is a field in a group that already exists.
 
+**THE STATUS FIELD LANDED 2026-12-07** as `IOTDATA_NODE_STATUS_REFUSED` (0x1A, u32), with I.28's
+counter reader in the same change -- the two answer the same question and only together do they
+answer it for a sensor, which has no console table at all.
+
+**AND IT GOES OUT EVEN WHEN ZERO, which is the opposite of every other optional field in that
+group and is the whole point.** Supply and heap are omitted when absent because a zero there is a
+lie -- a flat battery, an exhausted heap. A zero here is the useful answer "I have refused nothing",
+and a key that disappears at zero **cannot be a denominator**: a test that wants to say "exactly one
+command was refused" has nothing to subtract from. The presence flag is for an application that does
+not count refusals at all, not for the count being uninteresting. Pinned by
+`test_node_status.c/test_refused_is_a_denominator`, whose central assertion is literally that a zero
+is on the wire; mutation-verified by making the encode skip a zero, which fails it.
+
+**0x1A AND NOT 0x11**, because the CONTENT volume group took 0x11..0x19 inside the node group's own
+documented 0x00..0x1F range and 0x0D/0x0E are retired rather than free. The arithmetic is written at
+the key, since a key is forever and a capture outlives the firmware that wrote it. The keydef row
+went in **with** the key, per the warning the keydef table carries about PERSIST having once existed
+on the wire with no name.
+
 **THE EXPENSIVE HALF IS A DECISION.** For an operator to learn a command's fate at the time they
 send it, something has to come back -- a one-byte acknowledgement keyed by the command's
 DISCRIMINATOR would do it, which is a pleasing fit since `--again` already mints one and an
@@ -1514,47 +1544,47 @@ was harmless is that nobody has written these rows -- see also the `0x001..0x005
 no STATUS group and on no console line, so even a correct write could not be confirmed from outside.
 That is the same shape as **I.26** and probably wants the same answer.
 
-## I.28 -- the platform node layer's counters are readable on no node but the relay
+## I.28 The platform node layer's counters are readable on no node but the relay -- **RESOLVED 2026-12-07**
 
-RAISED 2026-12-07, while adding `refused` to the relay's console stat line for I.26's cheap half.
-Looking for the same line on a sensor found that there is no such line, and then that there is no
-reader of any kind.
+**THE FIX IS A READER, NOT NEW STATE**, which is why this was worth doing before anything bigger:
+all eight counters were already maintained correctly and already correct. Nothing could obtain them.
 
-**THE EVIDENCE, which is a grep for each counter's name.** `iotdata_node_runtime.h:374,378` declares
-seven: `stat_rx`, `stat_requests`, `stat_reports`, `stat_commands`, `stat_unknown`, `stat_windows`,
-`stat_refused`. Every one is incremented. **None is printed, published, or asserted anywhere.** The
-platform console's `stat` verb (`iotdata_node_console.h:298`) reports *"device uptime, reset reason,
-heap"* and never touches the node layer; no STATUS group carries them; no test reads them.
+**EIGHT, NOT SEVEN.** This entry listed `stat_rx`, `stat_requests`, `stat_reports`,
+`stat_commands`, `stat_unknown`, `stat_windows` and `stat_refused` and missed
+**`stat_reports_failed`**, which is declared sixty lines away in a different section of the same
+struct -- the one I.21 was chased with on the relay, where it was readable only because the relay
+keeps a parallel set. A counter nobody can read is also a counter nobody notices is missing from a
+list of counters nobody can read.
 
-`stat_windows` is the clearest case because it has no counterpart anywhere: incremented at
-`runtime.h:716` and that is the only other mention of it in the tree. It is also the one a
-duty-cycled node most wants -- how many receive windows this node has actually opened -- which is
-why the answer here is not to delete it.
+**WHAT LANDED.**
+- `iotdata_node_counters_t` + `iotdata_node_counters()` + `iotdata_node_counters_str()` in
+  `iotdata_node_runtime.h`, beside the struct. The accessor returns facts and the formatter renders
+  into a caller's buffer; neither logs, per the platform seam.
+- `iotdata_node_console_runtime.h`: `node stat`, with an attach taking the node, exactly the
+  registration pattern `report`, `conf` and `sett` already use. Added to the app template (so every
+  future application gets it for nothing), the simulator and the gateway.
+- **THE SPELLING IS THE RELAY'S, AND THAT WAS THE POINT.** The relay has printed
+  `rx=.. requests=.. reports=.. reports_failed=.. commands=.. refused=.. unknown=..` from its own
+  parallel counters since long before this; a platform verb saying the same thing in different words
+  would have made the fleet LESS uniform. So one grep now reads a sensor and a relay, and the
+  relay's copy becomes deletable rather than contradicted. **That deletion is the I.10 reduction
+  this was really for and it is not done here** -- the relay's line carries mesh fields this one
+  knows nothing about, so it is a separate step.
 
-**THE RELAY IS THE EXCEPTION AND THAT IS THE POINT.** `relay_node.h:150,159` declares its own
-parallel set and `app_console.h`'s `node stat` prints it, which is why `reports_failed` was readable
-on the bench when I.21 was being chased and why `refused` could be added there in one line today. So
-this is **I.10's shape exactly** -- a platform fact that is not in force until somebody writes it a
-second time in the relay -- and it is the fourth instance of that pattern rather than a new one.
+**AND THE RELAY'S STATUS NOW TAKES ITS REFUSAL COUNT FROM THE PLATFORM'S COUNTER, NOT ITS OWN.**
+Taking it from the parallel set would have put the wire and the console in disagreement with nothing
+to reconcile them, which is the complaint restated rather than fixed.
 
-**WHAT IT COSTS.** Every app on the platform runtime (sensor, simulator, survey) is a node whose
-own account of what it received, answered, refused and ignored cannot be obtained by any means: not
-over the air, not at its console, not by a test. On a sensor that is precisely the gap I.26 is about
--- `test_16`'s refusal item has to grep the serial log for an `ESP_LOGW` the application prints,
-because the counter that knows the answer is unreachable. A log line is evidence; a counter is a
-denominator, and only one of them survives a log level change.
+**WHAT IS STILL TRUE: A SENSOR HAS NO CONSOLE TABLE AT ALL.** Not an empty one -- none. So the
+console half of this reaches the template, the simulator and the gateway, and the only door to a
+sensor's counters is the air. That is why I.26's STATUS field was the right thing to land in the
+same change, and it is the half that reaches the nodes that most needed it.
 
-**THE SHAPE OF THE FIX, which is why this is an entry and not a patch.** The counters live in the
-`iotdata_node_t` the app owns, and the platform console's built-ins take no node handle, so the verb
-needs the registration pattern the subject consoles already use -- an `attach` that takes the node,
-plus an `IOTDATA_NODE_..._CONSOLE_COMMAND` macro the app adds to its table, the way `report`, `conf`
-and `sett` are done. With a `*_str` formatter in the runtime beside the struct, per the platform
-seam contract (a node header returns facts and never logs). That is three files and a line in each
-application, plus a flash of all four firmwares -- small, but not a one-liner, and it should land
-with I.26's STATUS field rather than before it, since both answer the same question and the field is
-the one that reaches a manager.
-
----
+**PINNED:** `test_node_runtime.c`, eleven assertions -- a poisoned destination (so a field the
+accessor forgets is loud), every field set to a distinct PRIME (so a crossed pair cannot cancel),
+the formatter's length and all eight names, the last refusal's words last and absent when there are
+none, a too-small buffer, and the three bad-argument cases. Mutation-verified: deleting one line of
+the accessor fails three of them.
 
 ## I.29 An absent numeric column reaches a JSON reader as `0`, and the C decoder was hardened against exactly that
 
