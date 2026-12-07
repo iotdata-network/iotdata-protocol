@@ -627,11 +627,55 @@ only in an answer to a question.
    rule; or stop seeding a window scope into an always-on node's RECEIVE rule; or accept that the
    report means "my configured window scope" rather than "my window" and say so here.
 
-## I.8 No originator has ever written a DISCRIMINATOR, so an operator cannot retry a command
+## I.8 An operator could not retry a command: nothing minted a DISCRIMINATOR (FIXED), and the gateway still ignores its own dedup verdict (OPEN)
 
-**Status: OPEN, and it wants deciding as one piece with the second half below.** Traced 2026-12-03
-(doc/node.md findings 24 and 25). The protocol defines the remedy, the down table's whole design
-depends on it, and nothing that originates a command has ever used it.
+**Status: FIRST HALF RESOLVED 2026-12-07. The second half is still OPEN and is still a decision.**
+Traced 2026-12-03 (doc/node.md findings 24 and 25). The protocol defines the remedy, the down
+table's whole design depends on it, and nothing that originates a command had ever used it.
+
+> ### RESOLVED: an originator can now write one, and an operator can ask it to
+>
+> `iotdata_node_down_discriminator()` mints four bytes next to the hash it exists to defeat;
+> `node_send_down()` appends the TLV when asked; `--again` on the control tool and `"again": true`
+> on the ctrl channel are the asking. **Never automatic** -- an originator that discriminated every
+> frame would stop any flood terminating, since no relay could recognise its own copy coming back.
+> Unit cover in three suites, and `node.discriminator` (4 items) asserts the pair on hardware: the
+> same MEASURE sent twice is acted on ONCE, sent twice discriminated is acted on TWICE. It is
+> visible in the gateway's own log, which is the shortest statement of the whole issue:
+>
+> ```
+> node: down -> F1B (10 bytes, tracked,   control)                  <- the command
+> node: down -> F1B (10 bytes, duplicate, control)                  <- sent again: judged a dup, SENT ANYWAY
+> node: down -> F1B (16 bytes, tracked,   control, discriminated)    <- sent again with --again: a new down
+> ```
+>
+> Six bytes buys the retry: a two-byte TLV header and the four-byte value.
+>
+> **A second defect fell out of it and is also fixed.** No TLV walk in the tree NAMED the type, so
+> a discriminator fell through to the `unknown` arm: every deliberate retry would have bumped a
+> counter that is read as "a manager is speaking a dialect I do not have", and the platform walk
+> would have written a blackbox record saying so. The frame still worked, which is why it would
+> have stayed -- nothing fails, a number just stops meaning what it says.
+>
+> **What this does NOT do is change what a repeated click means today**, because the gateway still
+> does not honour its own verdict. See the paragraph below, which is the open half.
+
+### STILL OPEN: the gateway transmits a frame it has itself judged a duplicate
+
+The second half of the original finding is untouched and is the part that is a DECISION rather than
+an edit. `node_send_down()` computes `iotdata_node_down_offer_topic()`'s verdict, logs it, and
+transmits regardless; `iotdata_node_down_transmit(ev)` exists for exactly this and still has no
+caller in the gateway. So an undiscriminated repeat still goes on the air, and whether it does
+anything depends on who is holding it -- the acted window at the far end for thirty seconds, a
+relay's hold table for a day.
+
+**Why it was deliberately NOT fixed alongside the above.** Honouring the verdict would make a
+repeated command silently do nothing, everywhere -- more honest and less useful -- and `--again` is
+what makes that acceptable rather than merely strict: there is now something for an operator to do
+about it. So the fix is cheap and the question is no longer blocked, but it is still a behaviour
+change and it is still the user's call. `node.discriminator` deliberately does not assert either
+way on it: every claim in that file holds whether the gateway honours the verdict or not, which is
+what made the test writable before the decision.
 
 ### What
 
@@ -676,7 +720,8 @@ everywhere**, which is more honest and less useful.
 The shape that makes both right: honour the verdict in the gateway, AND have an originator that is
 RE-sending add a DISCRIMINATOR TLV carrying anything that varies, so the frame is a new down by
 construction. It belongs in the control tool and in the gateway's own `ctrl` path, not anywhere near
-the hold table, which is behaving exactly as designed. It changes what an operator's repeated click
+the hold table, which is behaving exactly as designed. **The second clause is done (2026-12-07);
+the first is the one still waiting.** It changes what an operator's repeated click
 means, from "no-op for a day" to "genuinely try again" -- almost certainly what they expect, but a
 behaviour change either way. See also I.3: with no acknowledgement on this path, a retry is all the
 operator has.
@@ -931,6 +976,86 @@ later adopts -- which was a live hazard, not a hypothetical: the relay's own fiv
 happens to the per-row validate/notify hooks, which are CONFIG's best feature and have no equivalent
 in SETTINGS. Until then CONFIG carries both, and the convention above is what keeps them apart.
 
+**DESIGN AGREED (Matt, 2026-12-06), AND IT ANSWERS THE HOOK QUESTION.** The structure is three
+levels: a SETTINGS TLV key per **class**, a sub key per **form**, and the row itself below that.
+
+| class | forms today | from |
+|---|---|---|
+| `node` | `down`, the station, the report rules, the filter policy | `down` block + today's SETTINGS |
+| `mesh` | the private engine | `mesh` block |
+| `diag` | `bbox`, and the capture policy (`cats`, retention) | `bbox` block + the console-only filter |
+| `powr` | `batt` | `battery` block |
+| `gate` | `mqtt`, `ddup` | `mqtt` + `ddup` blocks |
+| `radi` | `lora-e22` | the E22 block |
+| `stor` | `content` | `content` block |
+
+A class is **always present even when its form differs** -- that is what makes it a class: *"yes we
+have diag, and currently that's bbox. yes we have radio, and currently that's lora/e22."* Anything
+application-specific (`cart`) is NOT in this list and stays in CONFIG: *"we provide it as an optional
+extra in the node platform, but it's not a mandatory part of it, therefore it's not in the
+request/settings."* **A form names the concrete realisation, whatever kind of thing that is** -- a
+part (`lora-e22`), a protocol (`mqtt`), or a destination (`diag/slog`, `diag/file`). No abstraction
+over the forms is attempted, and that is deliberate: *"I don't want to try and figure out an abstract
+form that can work for all types, but rather just acknowledge that each type is whatever-it-is within
+itself."*
+
+**THE HOOKS SURVIVE BECAUSE THE LEAF IS STILL A CONFIG ROW.** This entry's open question was what
+happens to the per-row validate/notify machinery. The answer is that nothing happens to it: the leaf
+level keeps the X-macro row -- type, min, max, default, flags, validator, notify, help -- and only its
+ADDRESS changes, from a hand-allocated flat id to `class/form/row`. Generic typed format and parse,
+bounds, string slots and pinning come with it. The alternative, a hand-written arm per key in each
+direction the way SETTINGS does `station` and `filter` today, is how the missing-keydef bug of
+2026-12-06 would be written eighty more times.
+
+**AND IT REMOVES THE GLOBAL NUMBERING.** The ten blocks already occupy contiguous id ranges by
+convention (`down` 0x01.., `mesh` ..0x33, `mqtt` 0x3D.., `ddup` 0x45.., `bbox` ..0x4D, `stat` 0x53..,
+`cart` 0x5E.., `batt` 0x63.., `content` 0x6B..), so the nesting makes explicit what the layout already
+implies -- and each form's rows then start at zero again, so adding one stops being an allocation
+against every other block.
+
+**Open points carried into the implementation.** (a) `stat`'s five rows are the gateway's own display
+and publish cadences and have no obvious class -- `gate/stat` or stay in CONFIG. (b) `mesh` is 29 flat
+rows and needs a form name, or subdividing. (c) A class's whole subtree must fit a kvr value, so
+255 bytes, and the tree as a whole exceeds a radio frame -- a read must narrow, which means the
+selection grammar takes a path. (d) Multiple instances of one form (two brokers) address by index;
+see I.17's successor note below.
+
+**BLOB IS A ROW TYPE NOW (2026-12-07), AND ITS TEXT SETTER IS THE ONE THING STILL MISSING.**
+`report` and `filter` are lists of fixed-size records rather than scalars, so lifting them needed a
+row type with no width. `IOTDATA_NODE_CONFIG_TYPE_BLOB` had been defined and refused since the
+8-bit record landed, with the note *"the same storage question with no caller to answer it"* -- and
+the answer turned out to be that there was no question: a BLOB is a STRING whose bytes nobody
+promised were printable, so it takes the same fixed slot, the same length-as-bounds rule, the same
+borrow at decode and copy at commit. One predicate (`type_is_sized`) now covers both at every
+storage site, and the two sites that are about TEXT still name STRING, so a reader can tell which
+kind of site they are in. A blob's default is always EMPTY, because strlen cannot measure bytes that
+may hold a zero and an empty list is what every caller wants anyway.
+
+Its text form is HEX, which is this protocol's standing answer for bytes it cannot name, and a
+clamped hex dump ends in `..` because a cut one is a different value rather than a shortened one.
+
+**What is NOT done: setting a blob FROM text.** Every other type parses by borrowing the caller's
+string -- a staged string points at argv and the commit copies it -- but a blob's text is hex, so
+its bytes do not exist until something decodes them, and whatever holds them must live until the
+commit. The candidates (a static scratch, an arena on the update, decoding in place over the
+caller's buffer) differ in whether TWO blob rows can be written in one transaction, which matters
+now that a kvr is the transaction unit. That is a question the first caller answers, which is the
+console -- the same reason BLOB's storage waited for its own caller rather than being guessed at.
+
+**SO THE ORDER IS CONSTRAINED: no row may be lifted to BLOB until the text setter exists**, or
+`filter` loses the console and gateway write path it has today. Over the air is unaffected --
+`value_decode` borrows the frame's bytes, which is the ordinary path.
+
+**MULTIPLE INSTANCES OF ONE FORM.** Matt: *"each configurable for an mqtt needs an id/index ... other
+than have gate/mqtt[0], gate/mqtt[1] ... ? (where they are just different 8 bit keys)."* Both were
+considered and the key is the right place, not the value: an index inside each leaf value repeats
+itself on all eight of that broker's rows and leaves a reader unable to tell an indexed leaf from a
+plain one. VARIANT already does this at the key -- `[flavour:3][variant:4]` with index 15 the wildcard
+and `__iotdata_node_tlv_key_canon()` masking it off so ONE keydef row serves every index -- so the
+form key packs `[form][instance]` by that precedent, with a wildcard instance meaning all of them.
+Sixteen forms and sixteen instances per class is beyond any real gateway; a two-byte form key with
+the instance always present is the escape if it ever is not.
+
 ## I.18 The cart window is a RECORDER action, and it is not the recorder
 
 **Status: OPEN, small** (found 2026-12-06 while regrouping the actions onto subsystems).
@@ -1078,3 +1203,326 @@ Picking a smaller number is the whole fix; picking where it comes from is the de
 **Note the 240 is the radio's CONFIGURED size**, not a constant of the part
 (`LORA_PACKET_SIZE_DEFAULT` is 240 and the driver supports others), so whatever carries it should
 carry the configured value rather than a compile-time maximum.
+
+**DIRECTION DECIDED (Matt, 2026-12-06): it is an INTERNAL API fact, not a setting.** The first
+sketch of the config regrouping had `max_payload` as a form-independent RADIO setting the node layer
+would read. That is wrong, and the reason is the one that settles it: *"a payload may be smaller for
+other reasons, incl. dynamic ones."* A mesh forward header, listen-before-talk, a link rate that
+changed -- each can reduce what will actually go out, and none of them is a configured value. A
+settings row would therefore be a STALE COPY of a runtime fact, which is a worse failure than the
+current one: it would read plausibly and be wrong only sometimes.
+
+So the radio driver ANSWERS the question, and the node layer asks it. That also disposes of the seam
+worry above -- `relay_node.h` does not need `LORA_PACKET_SIZE_MAX` to leak in through the
+application's include order, because it asks the platform rather than the part. What remains to
+decide is only where the accessor lives (the transmit seam is the obvious candidate, since the
+number is a property of the thing about to send) and whether it reports the radio's ceiling or the
+ceiling MINUS whatever the current path will add.
+
+## I.22 PARTIAL is sent but never reassembled, so a multi-frame write is not a transaction
+
+**Status: OPEN, and knowingly deferred** (2026-12-06, during the SETTINGS regrouping design).
+
+**The facts.** PARTIAL exists and the SENDING half is easy -- a writer that will not fit a frame
+splits and marks the pieces. The RECEIVING half is not implemented at all: there is no cache that
+holds a piece, no coalescing of pieces into one update, and therefore no way for a reader to know a
+write is incomplete. Each frame is applied as it arrives, on its own.
+
+**Why that matters more for the nested settings tree.** A class's subtree can exceed a frame, so a
+write to `mesh` or to `gate/mqtt` may genuinely need two. Applied frame by frame, the node spends
+some interval holding half of an operator's intent -- and for cross-row validation (`min` below
+`max`, a peer list that must match a count) that interval is a window in which the node is
+configured to something nobody asked for.
+
+**The contract the protocol should state.** Matt: *"the multiple partials must arrive, or i don't do
+anything. that's a nice consistency contract."* So the protocol defines PARTIAL as transactional:
+pieces are staged and nothing is applied until the last arrives.
+
+**And the implementation does not do it yet, deliberately.** *"i think the protocol should define the
+behaviour as being transaction like, but i'm OK that our implementation does not do it yet ... so
+it's a known short coming."* Until then a writer may either split across frames or use PARTIAL and
+the two are treated the same -- both apply piecewise.
+
+**What it would take, so the size of the gap is on record.** The staging machinery already exists and
+already does all-or-nothing WITHIN a frame: `iotdata_node_config_update_begin` / `_stage` / `_commit`,
+with `_peek` so a validator sees a value as it WILL BE. What is missing is lifetime, not mechanism --
+the stage must outlive the frame, be keyed to the transaction, and **expire**. The expiry is the part
+that makes this not-now rather than small: a stage that never completes has to be discarded, or a
+half-written block sits in RAM until some unrelated write commits it, which is a worse failure than
+the piecewise application it was meant to prevent.
+
+## I.23 The station shares the settings block's version, so every layout change re-commissions the node
+
+**Status: RESOLVED 2026-12-07, and resolved more generally than it was raised.** (Noted in
+`iotdata_node_settings.h` on 2026-12-06 and deferred there; promoted to an issue the same day when
+I.17's design made the next version bump certain; built the next day as the first step of that
+design.)
+
+**The facts.** `iotdata_node_settings_attach_as()` matches a saved block on **tag, version and size**,
+so any change to `iotdata_node_settings_t`'s layout invalidates the whole block and every field in it
+returns to its default. `IOTDATA_NODE_SETTINGS_STATE_VERSION` is already at 5. The station is in that
+block, and the station is the one field that cannot be re-derived: *"a commissioned node needs
+commissioning again. That is a visit."*
+
+**Why it blocks I.17.** Lifting the platform's rows into a nested SETTINGS tree changes that layout by
+construction. Done as written, the lift costs a re-commission of every node on the bench and a site
+visit for every node in the field -- paid not for the station's sake but for a change the station has
+nothing to do with.
+
+**The fix, which the header already names.** The station belongs in a state block of its OWN, under
+its own tag and a version of **1**, *"so that no future layout change here can ever cost that visit
+again."* It is the one field whose loss costs a visit and the one field that will never change shape.
+
+**So the order is forced:** split the station out first, as its own small and separately reviewable
+change, and only then regroup. Done in that order the regrouping's version bump costs nothing but
+defaults, which are re-derivable. Done in the other order it costs a visit, once, for nothing.
+
+**WHAT WAS BUILT, AND WHY IT IS NOT THE FIX THIS ENTRY ASKED FOR.** The header's own note proposed
+giving the station a state block of its own, under its own tag and a version of 1. That would have
+worked and would have been three lines. Matt's call was to solve the general problem instead:
+*"part of this unit/system test and design work for settings can now implement the upgrade state
+mechanism for station id. in future, we might do the same for other fields as well (it's really
+common in firmware upgrade), and now we can show the way with the station id on how the mechanism
+works."* Which is right -- a block that must never lose one field is not a peculiarity of SETTINGS,
+and the separate-tag trick only ever rescues the one field somebody thought of in advance.
+
+So `iotdata_node_state.h` gained an optional **upgrade function** per block
+(`iotdata_node_state_insert_upgrade`), called when the TAG matches and the stored VERSION is OLDER
+than this build's. It is handed the stored bytes and a block already holding this build's defaults,
+and carries across what is worth carrying. The block is then `upgraded` rather than `restored` --
+a distinct state, with its own counter, reported on the boot line beside `restored` and `defaulted`.
+
+**The policy, and every clause of it is a way to lose something.** OLDER ONLY: a stored version
+newer than ours is unreadable by construction and defaults, as a downgrade always did. AN EQUAL
+VERSION WITH A DIFFERENT SIZE IS A BUILD MISTAKE, not a migration -- the version says the meaning
+did not change, so the size says somebody moved the struct and forgot to bump; it defaults. ONLY A
+FIELD AT A PINNED OFFSET CAN BE CARRIED, because there is no old struct to read through and must not
+be -- so `iotdata_node_settings.h` now carries a static assertion that the station is at offset 0
+and is a `uint16_t`. It has been the first field in every revision this tree has shipped; the
+assertion is what stops that being luck. WHAT COMES ACROSS IS STILL CHECKED: a station of 0 was
+never commissioned and one above `IOTDATA_STATION_ASSIGNABLE_MAX` is not an identity, and in both
+cases the default stands -- a node wearing somebody else's station is worse off than one that needs
+re-commissioning, because it would answer to it. AND THE IMAGE IS REWRITTEN: an upgrade marks the
+store dirty so the tick replaces the old record, and until it does the upgrade runs again every
+boot, which is why it must be idempotent.
+
+**Tested both ways.** `test_node_state.c` covers the mechanism on its own terms -- the upgrade runs
+once, is told which version and how many bytes it is reading, is idempotent across reboots, becomes
+an ordinary restore once the image is rewritten, and is NOT called for a newer version, for an equal
+version with a changed size, or for a block that registered no upgrade function at all.
+`test_node_settings.c` drives it through the real attach path with the real tag, version and struct:
+an older block of a different shape yields the station and nothing else (its filler is `0xAA`, so a
+schedule or filter row carrying any of it would be visible), and an implausible station is refused
+and counted as defaulted rather than as a successful upgrade.
+
+**The hardware proof arrives free with the regrouping.** Every app already prints
+`iotdata_node_state_str()` at boot, which now carries `upgraded=`. So when I.17's lift bumps
+`IOTDATA_NODE_SETTINGS_STATE_VERSION` -- and it will, from a flat struct to a record image, which is
+a storage-shape change and not merely a layout one -- the relay's own boot line is the assertion:
+`upgraded=1`, and a station that is still F1B. Nothing has to be invented to test it, and faking a
+version bump now to test it early would have tested the fake.
+
+**Still outstanding from the same family, and part of the lift rather than this entry:** the CONFIG
+image's format marker (`IOTDATA_NODE_CONFIG_IMAGE_MAGIC`, `0xC0`) must go to `0xC1` when the row ids
+are renumbered, or an old image's records match new ids and load plausible wrong values in silence.
+
+**Related.** The CONFIG image has the same hazard and already handles it: a leading format marker
+(`IOTDATA_NODE_CONFIG_IMAGE_MAGIC`, `0xC0`) whose comment says *"Bump the marker for the next format
+change, and an old image is then refused by construction rather than by arithmetic that happens to
+work out."* The regrouping renumbers every row id, so an old image's records would match new ids and
+load plausible wrong values silently. **Bumping that marker to 0xC1 is part of the lift, not an
+afterthought.**
+
+## I.24 REQUEST should take the same class/form shape as SETTINGS, and its action space already says so
+
+**Status: AGREED 2026-12-07, deliberately sequenced AFTER the SETTINGS lift (I.17).** Matt, having
+settled the class/form structure for SETTINGS and the number alignment with REQUEST: *"that leads me
+to think that we should apply the same class/form style to request as we do to settings. that
+condenses the request space, and aligns it, and gives it forward scalability. then it becomes pretty
+unified across both request/settings: the same KVR at the top level are equal across both, one is
+settings, one actions."*
+
+**THE EVIDENCE IS ALREADY IN THE HEADER, which is what makes this a tidy-up of the wire rather than a
+new idea.** The action macros are ALREADY named by class and form -- `ACTION_DIAG_BBOX_ENABLE`,
+`ACTION_DIAG_BBOX_CLEAR`, `ACTION_DIAG_BBOX_DUMP`, `ACTION_DIAG_CART_ENABLE`, `ACTION_MESH_PEERS_*`,
+`ACTION_NODE_STATIONS_DUMP`, `ACTION_NODE_FILTERS_DUMP`, `ACTION_CONTENT_*`. The structure exists in
+the names and is absent from the wire, where a subsystem key is followed by a FLAT action byte. So
+the form is currently encoded INTO the action number: bbox takes 0x00..0x02 and cart is 0x03, not
+because cart is the recorder's third verb but because three numbers were already spent. That is the
+same hand-allocated flattening the config row ids had, and the same fix -- give each form its own
+space and its actions start at zero again.
+
+**WHAT IT BUYS, beyond tidiness.** A verb can address a FORM. `requ recorder dump` cannot say WHICH
+destination to dump, and the moment `diag` has two (`bbox` and a `slog` or a `file`) that is not a
+hypothetical -- `diag/cats` already makes diag a two-form class. `requ diag/bbox dump` says it.
+
+**AND IT RETIRES AN ARGUMENT MADE EARLIER IN THE SAME DESIGN,** which is worth recording because the
+earlier one was wrong in an instructive way. The position was that RECORDER-the-verb-target and
+DIAG-the-config-domain were each correct for their own axis: you tell "the recorder" to dump
+whatever its destination happens to be, while you configure "diag" with destinations as groups.
+That holds only while there is exactly one destination. With two, the verb needs to name one, and
+naming one means the verb needs the form -- at which point the two axes want the same two words and
+the asymmetry was an artefact of the flat space, not a property of the domain.
+
+**IT ALSO ANSWERS I.18.** The cart window's action sits among the recorder's with a comment saying it
+*"wants either NODE, a CART subsystem of its own, or a proprietary number, and that is a decision."*
+Class/form decides it: cart is application-specific by Matt's own line on the settings side -- *"cart
+as you say is application specific ... it's not a mandatory part of it"* -- so it is a class in the
+DEVICE's half (0x80..0xFF), not a form of a platform class. The structure answers the question
+rather than the question needing a ruling.
+
+**THE BLOCK TO RECONCILE.** NODE 0x40 and MESH 0x41 already agree. Outstanding: RECORDER -> DIAG is a
+rename at the same number; STORE 0x43 -> STOR 0x46 is a renumber; POWR 0x43, GATE 0x44 and RADI 0x45
+become subsystems REQUEST can carry verbs for. And `iotdata_node_subject_name()` should then delegate
+its 0x40-and-above half to the shared class table, so the two halves of this space have ONE name
+table between them instead of a switch here and a table there.
+
+**WHAT DOES NOT UNIFY, stated so the claim is accurate.** Only the CLASS block (0x40..0x7F) is shared.
+Below 0x40 the two types mean different things and should: a REQUEST key below 0x40 is a REPORT
+SUBJECT and its value is a selection, while a SETTINGS key below 0x40 is about the ANSWER (TOTAL) or
+is one of the four original keys moving under `node/`. `requ status` asks for the status report;
+`sett node/report` says how often it is sent. Those are not the same question and no amount of
+alignment makes them one.
+
+**WHY AFTER AND NOT NOW.** REQUEST's current shape works and was proven on hardware on 2026-12-06,
+the day before this was raised. The SETTINGS lift is where the mechanism gets built and proven --
+the nesting primitives, the sticky form marker, the walker that refuses an unreadable one, the path
+grammar. Doing both at once moves two wire shapes in one step across the node, the gateway, the
+console, the control tool's vocabulary and the system tests, which is precisely the bundling I.17
+records as having been declined once already because it would have made both unreviewable. Done in
+order, REQUEST's change reuses a proven walker and carries its renumber once instead of twice.
+
+**Nothing is foreclosed in the meantime.** The SETTINGS classes are allocated at the shared numbers
+already, and the one disagreement (0x43) is harmless while the two remain separate tables.
+
+---
+
+## I.25 -- the CONFIG `written` scope answers a question nobody asked, and records rows a refused write never changed
+
+RAISED 2026-12-07, writing the first unit and system tests the scope has ever had. Both were drafted
+against the obvious reading of the name, both failed, and the reason is the finding.
+
+**WHAT IT DOES.** `_iotdata_node_config_written[]` is cleared at the top of every
+`iotdata_node_config_apply()` and set per record as that one frame is walked. So `conf written`
+answers *"which rows did the most recent over-the-air write name?"* Three consequences, all
+asserted in `test_node_config.c` now:
+
+- a LOCAL write -- the console, or any C caller going through `update_begin`/`stage`/`commit` -- is
+  never in it. A row set at the console is as written as any row can be.
+- the answer does not survive a reboot: it is a plain static array, not part of the image.
+- the next write REPLACES it. The scope is a record of one event, never a history.
+
+**WHY NOTHING CALLS IT.** `doc/node.md` 1.5 recorded "no system test either, and no caller" as two
+gaps. They are one fact: the only party the answer can inform is the manager that just sent the
+write, and that manager already knows what it sent. A scope with no possible consumer is not
+under-used, it is mis-specified.
+
+**AND ONE DEFECT THAT STANDS WHATEVER IS DECIDED.** The flag is set BEFORE the commit:
+
+```c
+if (i >= 0) {
+    _iotdata_node_config_written[i] = true;
+    (void)iotdata_node_config_update_stage(&u, id, &v); /* a rejection poisons the whole update */
+}
+```
+
+A write is all-or-nothing, so one bad value rejects the lot -- but every row in that frame is
+already marked written. **After a wholly refused write, `conf written` names rows that did not
+change.** That is wrong under any of the options below, and it is the one part that is a patch
+rather than a decision: mark on commit, from the staged set, not during the walk.
+
+**WHAT THE USEFUL SCOPE WOULD BE.** The question an operator asks of a node they have inherited is
+*"what has been chosen here, as against what this firmware would have defaulted to?"* -- because
+they do not have the build and cannot diff a table against it. Three ways to answer it:
+
+1. **differs-from-default**, computed on demand. No storage, no persistence question, and it answers
+   the operator's question directly. It cannot distinguish "nobody touched this" from "somebody
+   deliberately set it to what the default happens to be" -- and the next firmware may carry a
+   different default underneath that choice, at which point the row silently changes meaning.
+2. **a chosen-flag in the IMAGE**, one bit per row. Survives a reboot, survives a firmware change,
+   and records the DECISION rather than the distance from a build constant -- which is the thing
+   that actually transfers. Costs a bit per row and an image format change.
+3. **leave it as the last write's echo**, document it as such, and stop offering it as a scope a
+   manager may ask for -- it becomes an internal detail of the write path.
+
+(2) is the one worth having and the only one that needs a format change; (1) is nearly free and
+nearly right; (3) is honest and cheap. Not chosen here. **Sequenced after the SETTINGS lift**, which
+is already changing the image's magic -- a chosen-flag wants to land in the same format change
+rather than cost a second one.
+
+## I.26 -- a CONTROL command carries no reply, so REFUSED is unobservable and `stat_refused` is published nowhere
+
+RAISED 2026-12-07, writing the first application CONTROL tests on a sensor and then finding that one
+coverage box could not be closed by any test, because the thing it asks for does not exist on the
+wire.
+
+**THE THREE RESULTS ARE REAL AND ONLY ONE OF THEM TRAVELS.** `iotdata_node_control_result_t` is
+DONE, REFUSED or UNKNOWN, and the distinction is carefully made: REFUSED means the command was
+understood, ran, and declined -- a successful delivery with a negative outcome -- while UNKNOWN means
+no handler claimed the key. Both the relay's MEASURE and the sensor's produce a REFUSED with a
+written reason (`"no sensor group is both asked for and permitted by SEND_MASK"`). None of it leaves
+the node:
+
+- **CONTROL has no reply TLV.** A command is a down frame and nothing is sent back. An operator who
+  sends a command learns nothing about its fate except by watching for its effect.
+- **`stat_refused` is incremented in four places and published in zero.** It is absent from the
+  console's `node stat` line and absent from STATUS, so it cannot be read over the air OR at a
+  bench console. The counter exists and no reader exists.
+- **The reason string is local-only by design**, as `iotdata_node_control.h` states. That is a
+  defensible choice -- a reason is a sentence and the air is expensive -- but it is a choice about
+  the REASON, not about the RESULT, and the result is missing too.
+
+**WHAT THIS COSTS.** Every refusal test in the suite asserts an ABSENCE: `test_13`'s `0xF0` item and
+`test_16`'s policy-bounded trigger both say "nothing reached the air", which is the honest
+assertion available and is strictly weaker than the claim. An absence cannot distinguish *refused*
+from *never arrived*, *arrived and crashed*, or *arrived at a node that was asleep* -- and on a
+duty-cycled node the last of those is the common case. So the one failure mode an operator most
+needs to tell apart from silence is exactly the one that looks like silence.
+
+**THE CHEAP HALF IS NOT THE PROTOCOL.** Publishing `stat_refused` in STATUS's node group costs a
+field and closes the bench case completely: a test could then assert `refused` moved by one, which
+is a positive claim about the result. It says nothing to an operator in the field at the moment they
+act, but it makes the behaviour testable, and it is a field in a group that already exists.
+
+**THE EXPENSIVE HALF IS A DECISION.** For an operator to learn a command's fate at the time they
+send it, something has to come back -- a one-byte acknowledgement keyed by the command's
+DISCRIMINATOR would do it, which is a pleasing fit since `--again` already mints one and an
+operator who wants an answer is exactly the operator who sent a deliberate command. But a reply from
+a sleepy node is a second transmission on its budget, and a broadcast command would ask every node
+to answer at once. Not chosen here. **The STATUS field is independent of it and worth doing first**,
+because it converts a whole class of absence-assertions into real ones; see `doc/node.md` 1.3, where
+the box is now closed as "not a test that is missing".
+
+## I.27 -- the cart's CONFIG block can be written and reaches nothing, and its enable flag disagrees with ddup's
+
+RAISED 2026-12-07, while looking for a CONFIG/CONTROL subject with enough shape to test properly.
+The cart was the first candidate and was set aside for the sensor; these are what the reading turned
+up. Neither is a bug anybody has hit, because nothing writes these rows yet -- which is exactly when
+they are cheap to settle.
+
+**(1) `IOTDATA_NODE_CONFIG_CART_NOTIFY` IS A STUB ON THE ONLY NODE THAT TOWS A CART.** All eight rows
+name it, `iotdata_node_config_cart.h` defines it as a do-nothing default when the app does not, and
+the relay -- the one application with a cart -- never overrides it. So a write to any cart row is
+accepted, persisted and reported, and the running `cart_t` state machine is never told. The next
+window opens on the old numbers, and the row and the behaviour disagree until the node reboots.
+`CART_ENABLE` is the sharp one: an operator turning the cart off over the air gets a `conf` reply
+saying it is off while the rail still comes up on schedule. Either the rows need a notify that
+re-applies the config to the live machine, or they need `FLAG_REBOOT` so the node restarts and the
+disagreement cannot exist -- and (2) is the same question.
+
+**(2) `CART_ENABLE` IS `FLAG_NONE` WHILE `DDUP_ENABLE` IS `FLAG_REBOOT`.** Two comparable
+enable-a-subsystem booleans in two sibling config blocks, and they disagree about whether turning the
+subsystem on mid-flight is safe. One of them is wrong. `ddup`'s choice looks like the considered one
+(a transport cannot be brought up half-configured), and the cart's has the same shape: `cart_init()`
+is called once at startup with the pin and the full config. Deciding this settles (1) for free --
+with `FLAG_REBOOT` the notify stub becomes harmless rather than misleading.
+
+**(3) A DOCUMENTATION ERROR, FIXED 2026-12-07 ON SIGHT, recorded because of what it suggests.** The
+header's own banner claimed the block was `0x0D0-0x0DF` while the eight ids are `0x58..0x5F`. A
+manager reading the header to find out what to address would have addressed nothing. Fixed; worth a
+line here because it is the second id-range comment found wrong in two days, and the only reason it
+was harmless is that nobody has written these rows -- see also the `0x001..0x005` note under I.17.
+
+**AND THE CART IS UNOBSERVABLE EITHER WAY**, which is why no test closes this: cart state appears in
+no STATUS group and on no console line, so even a correct write could not be confirmed from outside.
+That is the same shape as **I.26** and probably wants the same answer.
