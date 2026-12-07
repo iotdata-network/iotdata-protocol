@@ -36,7 +36,7 @@
 | I.10 | a platform rule is not in force on the relay until written twice | open -- and see I.19 for the first fix built to its shape |
 | I.11 | a diagnostics dump writes to the store it is reading | **open -- and now the most dangerous entry here**: a negative margin measured twice, the second (2026-12-07) with I.21 fixed, so unconfounded |
 | I.12 | does a flash-backed store recover the pool a panic left behind | open, and the one with the most consequence |
-| I.13 | a station in a diagnostic record is decimal | open |
+| I.13 | a station in a diagnostic record is decimal | **resolved** 2026-12-07 |
 | I.14 | `blackbox_filter_clear()` cleared the mode too | **resolved** 2026-12-07 |
 | I.15 | a station filter did not persist | **resolved** 2026-12-06 |
 | I.16 | `IOTDATA_NODE_DIAG_*` is both a macro and a wire value | open; the deadline is the second wire value |
@@ -52,6 +52,7 @@
 | I.26 | a CONTROL command carries no reply, so REFUSED is unobservable | **cheap half done** 2026-12-07; the reply is open |
 | I.27 | the cart's CONFIG block reaches nothing | **(2) and (3) resolved** 2026-12-07; the notify gap is open and wider than cart |
 | I.28 | the platform node layer's counters have no reader | open |
+| I.29 | an absent numeric column reaches a JSON reader as `0` | open, and it is the C decoder's own hardened case unhardened |
 
 ---
 
@@ -789,23 +790,49 @@ have the flash backend explicitly ADOPT a valid pool at init and prove it does (
 already says whether the pool is trustworthy); or accept the window and correct the module's
 documentation, which currently promises the opposite.
 
-## I.13 A station in a diagnostic record is decimal while everything else in the project is hex
+## I.13 A station in a diagnostic record is decimal while everything else in the project is hex — **RESOLVED 2026-12-07**
 
-**Status: OPEN, a readability decision** (doc/node.md finding 45, 2026-12-04). A blackbox field is a
-plain integer, so the gateway appears in an FRX record as `1` and the relay as `3867` -- while the
-lab config, the protocol, every log line, every MQTT topic and every console report write `001` and
-`F1B`.
+**A station in a record is written `0x%03X`.** `0xF1B`, not `3867`. ND, FRX and FTX; the C
+decoders read it back with `strtol(base 0)`; `csv2json` keeps a `0x…` column verbatim instead of
+turning it into a number. Full reasoning at `_IOTDATA_NODE_BB_STATION` in
+`iotdata_node_diagnostics.h`, which is where somebody about to make it decimal again will be
+standing.
 
-It cost the DIAGNOSTICS system suite a false note on its first run: the assertion grepped for the hex
-station, found nothing, and reported "the frames recorded may be other traffic on the bench" while
-the gateway's own frame sat in the evidence file. **A human reading a dump by eye has the same
-problem and no test to catch it** -- `3867` and `F1B` do not look like the same node, and a reader
-comparing a dump against a gateway log converts every station by hand.
+**THE DECISION INSIDE THE DECISION IS THE `0x`, which no log line in this project has.** Bare `F1B`
+would have matched the logs exactly and was the obvious answer; it was rejected for three reasons,
+each of which cost nothing to have:
 
-The test converts now. The open question is whether the RECORD should: a hex renderer for a station
-field is a codec feature the module does not have, and adding one touches every record type that
-carries a station (`ND`, `FRX`, `FTX`) plus the JS reader. Worth deciding before anyone reads a dump
-in anger.
+- **It makes the change retroactive.** A record is read by things that hold no schema, and `001`
+  reads identically in both bases -- so a reader told "this column is hex" misreads every record
+  stored *before* the change, silently: `3867` becomes 0x3867, a station that cannot exist, out of
+  a record that was never wrong. The prefix lets one decoder read both spellings, so a store
+  spanning a firmware upgrade stays correct. The relay on the bench was carrying **5110 such
+  records** at the moment of the change, which is how concrete this was.
+- **It is the form `iotdata_node_control_station()` already accepts.** A station copied out of a
+  dump and pasted into a command now reaches the node it was read from. That function's own comment
+  documents the opposite case: `57d` typed back from a log parsed as decimal 57 and addressed
+  somebody else without a word of complaint.
+- **No reader needs telling.** `csv2json`'s `Number("0xF1B")` is 3867 with no edit at all; the edit
+  it did get only keeps the spelling in the JSON a person reads. A per-field schema annotation --
+  the thing this entry expected to need -- turned out to be avoidable entirely, because the value
+  declares its own base.
+
+**SEQUENCE, LEN AND THE REST STAY DECIMAL**, and the line is not style: a sequence is counted and
+compared, a length is measured, a result is an index into a names table. A station is *named*. Only
+the named thing changed base. `subject` was considered and left alone -- it is a TLV type, read
+against a names table rather than against a log line, and widening the change would have widened
+nothing but the diff.
+
+**WHAT CAUGHT IT AND WHAT NOW PINS IT.** Caught by the DIAGNOSTICS system suite's first run, which
+grepped for the hex station, found nothing, and reported that the recorded frames "may be other
+traffic on the bench" while the gateway's own frame sat in the evidence file -- then worked around
+it by converting. It greps for the hex again now. **A ROUND TRIP COULD NEVER HAVE FOUND THIS**: an
+encoder and a decoder that agree on a wrong base pass every round-trip assertion there is, and
+`test_node_diagnostics_records.c` had eleven record types' worth of them. So the new assertions are
+on the LINE (`test_station_is_hex`: the spelling, the field beside it still decimal, station 0 as
+`0x000`, and a legacy decimal record still decoding) and the JS reader got its first assertions ever
+(`blackbox/test/csv2json_test.js`) -- it had a `make` target that printed its output and nothing
+that read it, which is the other half of how a base nothing else used survived in there.
 
 ## I.14 `blackbox_filter_clear()` turns filtering off as well as emptying the list — **RESOLVED 2026-12-07**
 
@@ -1467,3 +1494,39 @@ seam contract (a node header returns facts and never logs). That is three files 
 application, plus a flash of all four firmwares -- small, but not a one-liner, and it should land
 with I.26's STATUS field rather than before it, since both answer the same question and the field is
 the one that reaches a manager.
+
+---
+
+## I.29 An absent numeric column reaches a JSON reader as `0`, and the C decoder was hardened against exactly that
+
+**Status: OPEN, a reader-contract decision** (found 2026-12-07 while fixing I.13). A blackbox record
+writes an absent numeric field as nothing at all -- `",,"` -- which is the whole reason these records
+are CSV lines and not structs: the sentinel has to survive. The C decoders honour it, each with its
+own "unknown" (`iotdata_node_bb__field_num(in, idx, absent)`), and
+`test_node_diagnostics_records.c` asserts it in the one place it matters most:
+
+> *"an unmeasured RSSI comes back ABSENT rather than as 0dBm, which would be the loudest frame ever
+> received"*
+
+**`csv2json` does the opposite, for free, in JavaScript:** `Number("")` is `0`. So the same FRX line
+that the C decoder reads as "this radio gave no reading" reaches a JSON consumer -- which is the
+gateway answering a request for records, and the control tool printing a dump for a person -- as
+`"rssi": 0`. Measured, not inferred: `FRX,1003:91,0x001,4661,,22` renders `"rssi": 0` today.
+
+**WHY NOTHING CATCHES IT.** The two readers of one record are in two languages and have never been
+compared. The C half has a suite; the JS half had none until 2026-12-07 (see I.13), and even now it
+asserts what it *does*, not what it should do about an absence -- because what it should do is this
+entry.
+
+**AND WHY IT IS A DECISION AND NOT A PATCH.** The fix is one line, and the question is which line.
+`null` says "no reading" and changes the shape of every record a consumer already parses. Omitting
+the key says the same thing and breaks `Object.keys` positionally. Reproducing each record's own C
+sentinel (INT16_MIN for an RSSI, 0xFFFF for a station) puts per-field knowledge back into a reader
+whose whole design is to hold none -- and I.13 just finished demonstrating that the *data* can
+declare what the schema need not. Whichever is chosen is a contract with every consumer of a dump,
+which is why it is written here rather than committed.
+
+**SCOPE:** every numeric column that may be absent -- the FRX rssi, the ND station and trigger, the
+NDS key, and the whole power family (`PWE` is almost entirely optional fields). An RSSI is the one
+that misleads hardest, because 0 dBm is not merely wrong, it is the strongest signal physically
+possible.
