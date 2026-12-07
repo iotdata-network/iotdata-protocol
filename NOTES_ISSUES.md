@@ -34,7 +34,7 @@
 | I.8 | a retry needed a DISCRIMINATOR | **half resolved** 2026-12-07; the gateway still ignores its own verdict |
 | I.9 | no node states which TLV types it accepts | open |
 | I.10 | a platform rule is not in force on the relay until written twice | open -- and see I.19 for the first fix built to its shape |
-| I.11 | a diagnostics dump writes to the store it is reading | open |
+| I.11 | a diagnostics dump writes to the store it is reading | **open -- and now the most dangerous entry here**: a negative margin measured twice, the second (2026-12-07) with I.21 fixed, so unconfounded |
 | I.12 | does a flash-backed store recover the pool a panic left behind | open, and the one with the most consequence |
 | I.13 | a station in a diagnostic record is decimal | open |
 | I.14 | `blackbox_filter_clear()` cleared the mode too | **resolved** 2026-12-07 |
@@ -44,7 +44,7 @@
 | I.18 | the cart window is a RECORDER action and is not the recorder | open, small |
 | I.19 | `NODE/RESET` advertised and implemented nowhere | **built** 2026-12-07 |
 | I.20 | `iotdata_node_control_init()` has no production caller | **resolved** 2026-12-07: kept and documented |
-| I.21 | a report is sized to the PROTOCOL's maximum, not the RADIO's | open -- direction decided, and the only entry here that has bricked a node |
+| I.21 | a report is sized to the PROTOCOL's maximum, not the RADIO's | **resolved 2026-12-07** -- an accessor beside the transmit; its non-convergence claim belonged to I.11 |
 | I.22 | PARTIAL is sent but never reassembled | open, knowingly deferred |
 | I.23 | the station shared the settings block's version | **resolved** 2026-12-07 |
 | I.24 | REQUEST wants SETTINGS' class/form shape | agreed, sequenced after I.17 |
@@ -738,6 +738,17 @@ its own write load rather than a site under traffic. **It is still the first obs
 negative margin rather than an inference, and it is the deployed default that produced it.** The
 same six dumps on the same hardware with the store cleared read 48 against 7 written.
 
+**AND A SECOND NEGATIVE MARGIN, MEASURED 2026-12-07, which is the cleaner of the two** because the
+confound is gone. The first observation (above) was on a node that was also refusing every frame for
+being oversize -- I.21 -- so it could be read as that bug's doing. I.21 is fixed now and every frame
+is correctly sized, and the margin is still negative on the same hardware: one `report diagnostics`
+against a 946-record backlog took `reports` 458 -> 880 and `reports_failed` 341 -> 663 in forty-five
+seconds while the store grew 2055 -> 2931. **876 records written against roughly 422 report attempts
+is a margin of about 1:2 AGAINST** -- the dump loses ground twice as fast as it gains it, and it
+does not stop until the node is rebooted. This is no longer an inference about a busy site: it is
+the deployed default, on an idle bench, with a backlog a real relay reaches in a month of uptime.
+A node in this state answers nothing else, so from the far side it is indistinguishable from dead.
+
 **The options:** the bench mitigation is `diag filter exclude FRX` before a dump. The durable fix is
 to bound a dump to a SNAPSHOT of the write head taken when it starts, so a dump reads what was there
 when it was asked and nothing it caused -- which is also the right answer to the second half of the
@@ -1076,70 +1087,60 @@ Full reasoning at `iotdata_node_control_init()` and this file's banner in `iotda
 
 ## I.21 A report is sized to the PROTOCOL's packet maximum, not the RADIO's
 
-**Status: open, found on hardware 2026-12-06.** A node builds a report up to
-`IOTDATA_MAX_PACKET_SIZE` (256). The E22-900T22 accepts 240 (`LORA_PACKET_SIZE_MAX`). A report that
-genuinely fills the frame is therefore built, queued, and refused by the driver:
+**Status: RESOLVED, built and verified on hardware 2026-12-07** -- but see the correction below,
+because this entry claimed a symptom that was not its own.
+
+**WHAT WAS WRONG AND IS NOW FIXED:** a report was built to the BUFFER's ~256 bytes and refused by a
+driver that accepts 240. Measured on relay f1b before and after, same backlog, same console line:
 
 ```
-diag: diagnostics report, 243 byte(s)                                   (the relay's own console)
-E device-e22900t22: lora_write(813): write: invalid length 248 (< 0 || > 240)
-W lora: TX - RESPONSE FAILED: ESP_ERR_INVALID_SIZE
+diag: diagnostics report, 243 byte(s)     <- before, and `lora_write: invalid length 248 (> 240)`
+diag: diagnostics report, 233 byte(s)     <- after
 ```
 
-**AND IT DOES NOT CONVERGE, which is what makes this more than a dropped frame.** The failed
-transmission is itself recorded as a diagnostic, so a DIAGNOSTICS dump with a real backlog generates
-records as fast as it sends them. Observed on relay f1b after 27 days of uptime: `reports=6464
-reports_failed=4780` inside ten minutes, the TX queue pinned at `q=7` (full), and record ids climbing
-(`42636` → `42688`) across consecutive dumps. **A node in this state answers nothing else** — every
-buffer is spoken for — so it reads from the far side exactly like a node that has gone deaf.
+**THE NON-CONVERGENCE IS NOT THIS ISSUE, AND IT SURVIVED THE FIX.** This entry said *"AND IT DOES
+NOT CONVERGE, which is what makes this more than a dropped frame"* and attributed the `reports=6464
+reports_failed=4780` episode to the oversize frame. That was wrong, and the fix is what proved it:
+with every frame correctly sized at 233 bytes, a single `report diagnostics` against a 946-record
+backlog still ran away -- `reports` 458 -> 880 and `reports_failed` 341 -> 663 in forty-five
+seconds, with the recorder growing 2055 -> 2931 records in the same window. **That is I.11** (a
+dump writes to the store it reads, so whether it ends is arithmetic), and it is still open. The
+2026-12-06 episode was the two compounding, and so was `node.request/every_advertised_subject_answers`
+failing its last six subjects.
 
-This is what made `node.request/every_advertised_subject_answers` fail its last six subjects on
-2026-12-06: the walk asks each advertised subject in turn, `diag` is the fourth alphabetically, and
-everything after it timed out. The item reported "the inventory promises what the dispatch cannot
-build", which was the wrong diagnosis of a right failure — the dispatch was fine and the node was
-drowning.
+So this entry no longer claims to be the one that bricked a node: it was the half that made each
+frame unsendable, and I.11 is the half that made the work unbounded. Fixing a real bug does not
+entitle its entry to the symptoms that were keeping it company.
 
-**Both node layers have it, by two different routes:**
+**THE DECISION, as taken (Matt, 2026-12-06): it is an INTERNAL API fact and not a setting.** A
+settings row would be a STALE COPY of a runtime fact -- *"a payload may be smaller for other
+reasons, incl. dynamic ones"* -- which reads plausibly and is wrong only sometimes. So the radio
+answers and the node layer asks, through an ACCESSOR beside the transmit: whoever supplies the `tx`
+is the only party that knows what the `tx` will take. `node_room_fn` in `relay_node.h`,
+`node_room_handler_t` in `iotdata_gateway_node.h`, both optional, absent meaning "the buffer is the
+only limit". Each application answers from its radio's CONFIGURED size (the relay from its
+`LORA_PACKET_SIZE` config row, the gateway from `lora_config.packet_size`), never from
+`LORA_PACKET_SIZE_MAX`, so neither node layer learns what part it is talking to. Both limits are
+real and the smaller wins: the buffer is what may be WRITTEN, the radio what may be SENT.
 
-| | what it passes as the packet size | should be |
-|---|---|---|
-| `relay_node.h:546` | `buffer_room(st->pool, h)` — its own buffer, ~256 | the radio's limit |
-| `iotdata_gateway_node.h:907` | `IOTDATA_MAX_PACKET_SIZE` literally | the radio's limit |
+**TWO CORRECTIONS THIS ENTRY GOT WRONG, both worth keeping because each is the kind of mistake that
+survives review:**
 
-**The mechanism to fix it already exists and neither uses it.** `iotdata_node_packet_budget()` reads
-`n->cfg->packet_max` and exists for exactly this. Neither of these layers calls
-`iotdata_node_attach()`, so neither has a `cfg` — which is also why `iotdata_node_value_room()` takes
-a packet size as an argument in the first place. They are each passing the wrong argument to a
-function designed to be told the right one.
+1. **The gateway's broken site was not the one named here.** This entry's table pointed at
+   `node_report_paged`, which PUBLISHES to MQTT and never reaches a radio -- so the protocol maximum
+   is the correct bound there, and changing it would have been a wrong fix to a non-bug. The
+   gateway's air path is `node_send_down()`, which was sized from its pool buffer. Both sites are now
+   commented with which of the two they are, because they look identical and are not.
+2. **The remaining sub-question answered itself by inspection.** "The ceiling, or the ceiling minus
+   what the path will add?" -- `relay_node_transmit` submits the frame bare, and the six bytes of
+   `IOTDATA_MESH_FORWARD_HDR_SIZE` are prefixed only when FORWARDING, a path that already reserves
+   `BUFFER_LENGTH_PREFIX` for them. So on the originate path the ceiling IS the whole answer.
 
-**Why the gateway shows it less:** it publishes its own reports to MQTT and airs only DOWN frames,
-which are commands and small. The relay airs everything, so it meets the ceiling first.
-
-**What it needs, and why it is not fixed here.** The question is where a node layer learns its
-radio's limit, and that is a seam decision, not a clamp: `relay_node.h` must not learn the number
-from `LORA_PACKET_SIZE_MAX` leaking in through the application's include order, because that header
-declares a platform seam and would then know it is talking to an E22. The shape that fits what is
-already there is for the application to state its limit the way an attached node states `packet_max`.
-Picking a smaller number is the whole fix; picking where it comes from is the decision.
-
-**Note the 240 is the radio's CONFIGURED size**, not a constant of the part
-(`LORA_PACKET_SIZE_DEFAULT` is 240 and the driver supports others), so whatever carries it should
-carry the configured value rather than a compile-time maximum.
-
-**DIRECTION DECIDED (Matt, 2026-12-06): it is an INTERNAL API fact, not a setting.** The first
-sketch of the config regrouping had `max_payload` as a form-independent RADIO setting the node layer
-would read. That is wrong, and the reason is the one that settles it: *"a payload may be smaller for
-other reasons, incl. dynamic ones."* A mesh forward header, listen-before-talk, a link rate that
-changed -- each can reduce what will actually go out, and none of them is a configured value. A
-settings row would therefore be a STALE COPY of a runtime fact, which is a worse failure than the
-current one: it would read plausibly and be wrong only sometimes.
-
-So the radio driver ANSWERS the question, and the node layer asks it. That also disposes of the seam
-worry above -- `relay_node.h` does not need `LORA_PACKET_SIZE_MAX` to leak in through the
-application's include order, because it asks the platform rather than the part. What remains to
-decide is only where the accessor lives (the transmit seam is the obvious candidate, since the
-number is a property of the thing about to send) and whether it reports the radio's ceiling or the
-ceiling MINUS whatever the current path will add.
+Full reasoning at the accessor's declaration in `relay_node.h`; the test is
+`test_report_fits_the_radio_not_the_buffer` in the relay suite, which asserts the clamp against its
+own absence (pass 1 measures what the same recorder builds with no seam, so pass 2's ceiling is a
+narrowing of a known number rather than a coincidence) and asserts in the other direction too, that a
+seam answering absurdly large still cannot build past the buffer.
 
 ## I.22 PARTIAL is sent but never reassembled, so a multi-frame write is not a transaction
 
