@@ -34,7 +34,7 @@
 | I.8 | a retry needed a DISCRIMINATOR | **half resolved** 2026-12-07; the gateway still ignores its own verdict |
 | I.9 | no node states which TLV types it accepts | open |
 | I.10 | a platform rule is not in force on the relay until written twice | open -- and see I.19 for the first fix built to its shape |
-| I.11 | a diagnostics dump writes to the store it is reading | **open -- and now the most dangerous entry here**: a negative margin measured twice, the second (2026-12-07) with I.21 fixed, so unconfounded |
+| I.11 | a diagnostics dump writes to the store it is reading | **resolved** 2026-12-07 -- a snapshot bounds the walk, AND a finished walk releases the slot; the first alone was not enough |
 | I.12 | does a flash-backed store recover the pool a panic left behind | open, and the one with the most consequence |
 | I.13 | a station in a diagnostic record is decimal | **resolved** 2026-12-07 |
 | I.14 | `blackbox_filter_clear()` cleared the mode too | **resolved** 2026-12-07 |
@@ -53,6 +53,7 @@
 | I.27 | the cart's CONFIG block reaches nothing | **(2) and (3) resolved** 2026-12-07; the notify gap is open and wider than cart |
 | I.28 | the platform node layer's counters have no reader | open |
 | I.29 | an absent numeric column reaches a JSON reader as `0` | open, and it is the C decoder's own hardened case unhardened |
+| I.30 | a node mid-dump is DEAF -- the pump never pauses for the queue, so a clear cannot reach it; plus nothing caps the store by records | open 2026-12-07 -- found by a suite item that read as a broken clear |
 
 ---
 
@@ -712,50 +713,108 @@ best that can be done without a seam.
 at build time that a layer has provided each hook it is replacing -- both of which are real changes
 to how the relay is built.
 
-## I.11 A diagnostics dump writes to the store it is reading
+## I.11 A diagnostics dump writes to the store it is reading — **RESOLVED 2026-12-07**
 
-**Status: OPEN, needs deciding before anything dumps on a live site** (doc/node.md finding 40,
-measured 2026-12-04). Every frame of a dump records an ND BUILD and an ND TRANSMIT, and the relay's
-radio seam adds an FTX. **A pull is a WALK, not a drain** -- the records stay and the cursor advances
-until it catches the write head -- so whether a dump ENDS is arithmetic: records read per frame
-against records written per frame.
+**TWO HALVES, AND THE FIRST ONE ALONE CHANGED NOTHING MEASURABLE.** That is the part worth keeping:
+the entry below had named one fix, it was the right fix, it was built and deployed — and the node
+ran away exactly as before. The second half was only visible once the first was in.
 
-Measured on the host: 40 records in, 7 frames out, 54 in the store afterwards -- two written per
-frame against seven or eight read. Measured on the bench with the filter OFF, which is the deployed
-default and the worst case: **54 read against 11 written, a margin of about 5:1** (better than the
-host, because a page on real hardware carried nine records rather than four). The system suite pins
-the margin at 2:1 so a regression fails a suite rather than a bench session.
+**(1) A WALK IS BOUNDED BY WHAT WAS IN THE STORE WHEN IT WAS ASKED.** `iotdata_node_diagnostics_budget()`
+snapshots the record count at the start of a walk; the walk spends it down and stops, so a dump
+reads what was there when it was asked and none of the records it causes. Full reasoning at that
+function in `iotdata_node_diagnostics.h`.
 
-**What is not measured is a busy site.** On a live relay FRX records every frame it HEARS, so a site
-busy enough to put four or five frames in the air during each frame of a dump takes the margin to
-zero -- and then one `ctrl diag dump` answers with an unbounded stream of frames on a shared
-channel, which is the worst failure mode in the system.
+**(2) A FINISHED WALK RELEASES THE PAGING SLOT HOWEVER ITS LAST FRAME WENT.** `node_report_pump()`
+said `if (ok && !more)`. Keeping the slot for a refused chunk is right while a report is
+INCOMPLETE — the pacing said not now, the report is still owed, the next pass offers it again. For
+a refused LAST chunk it is a different thing entirely: the walk was over, so `cursor` was back to
+0, so the next pass did not retry a chunk — **it began a fresh report and walked the whole store
+from the oldest record again.** And a dump writes, so the store it walked the second time was
+bigger than the first. Each restart was longer than the one before it. With three quarters of frames
+refused on a saturated queue (measured: 1140 of 1502), the last chunk nearly always was one. Reasoning at `node_report_pump`.
 
-**AND THE MARGIN HAS NOW BEEN SEEN GONE, ONCE, on this bench** (2026-12-04): six dumps read roughly
-42 records while the store grew by 332, i.e. the dump was losing ground eight to one. The relay was
-in the degraded state of doc/node.md finding 47 at the time -- `inserted=3406 flushes=57` on a store
-of 5860 records, the filter OFF, and the node had stopped receiving -- so this measures a node under
-its own write load rather than a site under traffic. **It is still the first observation of a
-negative margin rather than an inference, and it is the deployed default that produced it.** The
-same six dumps on the same hardware with the store cleared read 48 against 7 written.
+**THE ENTRY'S PREMISE ABOUT COST WAS WRONG, and it is why this looked expensive.** It said the fix
+"needs the recorder to expose its write head (or a record budget) to the builder, which is a
+cross-repo API addition rather than an edit". `blackbox_status().count` IS the record budget, and
+all three backends already maintain it — appended, evicted, erased-on-wrap, recovered-at-boot.
+**blackbox is unchanged by this fix.**
 
-**AND A SECOND NEGATIVE MARGIN, MEASURED 2026-12-07, which is the cleaner of the two** because the
-confound is gone. The first observation (above) was on a node that was also refusing every frame for
-being oversize -- I.21 -- so it could be read as that bug's doing. I.21 is fixed now and every frame
-is correctly sized, and the margin is still negative on the same hardware: one `report diagnostics`
-against a 946-record backlog took `reports` 458 -> 880 and `reports_failed` 341 -> 663 in forty-five
-seconds while the store grew 2055 -> 2931. **876 records written against roughly 422 report attempts
-is a margin of about 1:2 AGAINST** -- the dump loses ground twice as fast as it gains it, and it
-does not stop until the node is rebooted. This is no longer an inference about a busy site: it is
-the deployed default, on an idle bench, with a backlog a real relay reaches in a month of uptime.
-A node in this state answers nothing else, so from the far side it is indistinguishable from dead.
+**WHERE THE BUDGET LIVES, and both answers are forced rather than chosen.** It rides the `diag`
+HOOK and not a call from the builder, because `iotdata_node_runtime.h` includes nothing and must
+not reach up into the recorder — the platform seam, and the same reason `IOTDATA_NODE_DIAG` is a
+macro with a no-op fallback. And it rides in `iotdata_node_partial_t` beside `cursor`, because the
+two move together **including backwards**: when a record is read and will not fit the frame, a
+builder puts it back, and a budget kept anywhere else would have been spent on a record that was
+never sent. One rewind, two fields, one place.
 
-**The options:** the bench mitigation is `diag filter exclude FRX` before a dump. The durable fix is
-to bound a dump to a SNAPSHOT of the write head taken when it starts, so a dump reads what was there
-when it was asked and nothing it caused -- which is also the right answer to the second half of the
-problem, a pool that EVICTS during a paged dump and leaves the cursor pointing into the middle of a
-record that no longer exists. Both halves, one fix. It needs the recorder to expose its write head
-(or a record budget) to the builder, which is a cross-repo API addition rather than an edit.
+**AND ONE OF THE THREE BUILDERS NEVER PUT IT BACK.** All three layers build this report — the
+platform runtime, `relay_node.h`, `iotdata_gateway_node.h`, which is I.10 — and the relay's and the
+gateway's copies both kept a `prev` and rewound. The platform's did not: it broke out of the loop
+with the cursor already past the record it could not pack, under a comment saying that record
+"waits for the next request". It did not wait, it was **LOST, one per frame boundary, silently**,
+on every sensor and the app template. Found by reading the three side by side. Measured by the new
+test at a 72-byte frame: **6 of 12 records came out.** Fixed with the same `prev` rollback the
+other two had.
+
+**THE EVICTION HALF IS ANSWERED BY ENDING THE WALK, NOT BY RESYNCING.** The second problem the entry
+names — a pool that evicts during a paged dump, leaving the cursor pointing into the middle of a
+record that no longer exists — shows up as a store that runs out before the snapshot does. The walk
+ends there and the console dump says `short: the store lost records while it was read`. A resync
+would silently skip whatever the eviction took, and a dump quietly missing its oldest records is
+worse than a dump that stops.
+
+**WHAT IS DELIBERATELY UNCHANGED: a pull is still a WALK and not a drain.** The records a bounded
+dump declines are not lost — nothing removes them — so the next dump reads them from the oldest, as
+it always did. That is what makes bounding safe rather than merely terminating, and it is asserted.
+
+**PINNED, and the host is where this can be pinned at all** — a bench cannot manufacture a negative
+margin on demand, so for three days the only evidence was a ratio measured after the fact:
+- `test_node_diagnostics_instrument.c` / `test_dump_is_bounded_by_what_was_there` supplies a
+  NEGATIVE margin on purpose — eight records written per page against the five a page reads — and
+  asserts both that the dump ends and that it carries **not one** of the records written after it
+  began. Without the bound: 24 pages carrying 122 records where 12 existed, against its guard.
+- `test_node_diagnostics_instrument.c` / `test_a_record_that_does_not_fit_is_put_back`: twelve in,
+  twelve out across however many frames it takes. Without the rollback: 6 of 12.
+- `test_node.c` / `test_a_finished_walk_releases_the_slot` (relay, +7 checks) drives the slot with a
+  transmit queue that goes full part way through, and asserts `paged_subject` comes back to
+  `NODE_PAGED_IDLE`. Without it, the loop runs to its guard. **This is the assertion that would
+  have caught half (2) before the bench did.**
+
+**BENCH PROOF (relay f1b, 2026-12-07), and the before and after are the same hardware and the same
+verb.** Before: `report diagnostics` against an **858**-record store took `reports` 138 -> 1448 and
+the store 858 -> 3605 in eighty-five seconds, still climbing, and did not stop until the node was
+rebooted. After, against a store **ten times bigger**:
+
+| | reports | failed | store |
+|---|---|---|---|
+| T0 (trigger) | 62 | 0 | **8055** |
+| T+55s | 550 | 367 | 9097 |
+| T+110s | 1057 | 753 | 10149 |
+| T+165s | 1564 | 1140 | 11161 |
+| T+220s | **1564** | **1140** | 11168 |
+| T+275s | **1564** | **1140** | 11177 |
+| T+330s | **1564** | **1140** | 11189 |
+| T+385s | **1564** | **1140** | 11198 |
+| T+440s | **1564** | **1140** | 11207 |
+
+**It ended.** 1502 report attempts read an 8055-record snapshot in about three minutes and then
+stopped dead -- `reports` and `reports_failed` identical across **five** consecutive samples
+spanning four and a half minutes, with the store growing by 7, 9, 12, 9 and 9 records across them,
+which is this bench's ordinary idle recording rate and nothing else. `inserted` tells the same story
+from the other side: 274 at the trigger, 3380 by T+165s, and then 3387 / 3396 / 3408 / 3417 / 3426 --
+the dump stopped contributing at the same moment `reports` did. Growth was
+LINEAR throughout, +~500 attempts per sample, which is what a bounded walk being spent down looks
+like. (The pre-fix case was only ever sampled over two windows -- +406 attempts in 45s then +379 in
+40s -- so what was MEASURED there is that it did not stop, not that it accelerated. The mechanism
+says each restart walks a bigger store than the last, so it should; that is an inference and is
+written here as one.)
+
+**WHAT THIS DOES NOT FIX, and it is the next thing to look at:** the pump builds a frame every pass
+regardless of whether the transmit queue can take one, so on a long report 76% of the builds
+are refused — and a refused build still reads its records and writes its two. A dump therefore
+costs about one record written per two or three read -- 3106 written to read 8055 above, with **76%
+of the builds refused** -- where a paced one would cost a fraction of that. The walk terminates
+either way; it is a cost question, not a correctness one, and it is not this entry's.
 
 ## I.12 Does a flash-backed store recover the pool a panic left behind?
 
@@ -1530,3 +1589,46 @@ which is why it is written here rather than committed.
 NDS key, and the whole power family (`PWE` is almost entirely optional fields). An RSSI is the one
 that misleads hardest, because 0 dBm is not merely wrong, it is the strongest signal physically
 possible.
+
+## I.30 A node mid-dump is deaf, and the clear that would end the backlog cannot reach it
+
+**OBSERVED 2026-12-07** on relay f1b holding ~12,400 records. An over-air DIAGNOSTICS request starts
+a walk that takes minutes; the node did not hear the `diag-bbox-clear` sent during it. The tell is
+arithmetic: 966 records arrived across the clear and its twelve confirmation polls, which is
+dump-rate and not this bench's idle rate, and the count never fell. The store's SIZE is what turns
+this from a blip into minutes of unreachability, and the store had got that big because nothing caps
+it by records -- `blackbox_bound` takes both a record and a byte cap and the relay sets neither.
+
+Two separable things, and the first is the one that matters:
+
+**(a) THE PUMP DOES NOT PACE.** It builds a frame every main-loop pass whether or not the transmit
+queue can take one, so **76% of a long report's builds are refused** (measured: 1140 of 1502) and the
+node spends the whole dump building, transmitting or turning around. A refused build still reads its
+records and writes its own two, so the dump also costs about one record written per two or three
+read -- 3106 written to read 8055. A pump that asked the queue first would leave receive windows AND
+cost a fraction as much. This is the cost note I.11 left open, and the deafness is why it is not
+only a cost note.
+
+**(b) A CLEAR DOES NOT CANCEL AN OVER-AIR DUMP.** `iotdata_node_diagnostics_clear()` sets the
+CONSOLE dump inactive -- "a dump in flight has a cursor about to go stale" -- but the app layer's
+paged slot is untouched, and *that* is the cursor that goes stale. Since I.11 it recovers by itself
+within one build (the store reads short, so the walk ends and the slot comes back), so this is
+tidiness rather than a defect now. It is **I.10's shape again**: the platform cancels the dump it can
+see and cannot see the layer's.
+
+**THIS CLOSES AN OPEN TEST FINDING THAT HAD THE WRONG SUSPECT.** `iotdata-testing/doc/node.md`
+finding 47, from 2026-12-04: "the relay STOPPED RECEIVING part-way through `test_12_diagnostics.sh`
+and three items failed as if the code were broken", with `reports=4604 reports_failed=3468`, and
+"strongest correlate is flash write load". The flash load was a correlate OF the dump, not the cause
+-- and that entry's own numbers are **75% refused**, the same ratio measured independently on f1b
+three days later (1140 of 1502). Its workaround, "the whole file passes 17/17 on a relay whose store
+was cleared first", is this same lever stated from the other end: a small store makes the dump short.
+
+**WHAT IT COST:** a system-suite item (`node.diagnostics/the_filter_decides_what_is_stored`) failed
+with "the store did not clear", which reads like a broken clear and was not one. Three things fall
+out of that, all recorded in `iotdata-testing/doc/node.md` as findings 50-52: `diag_clear` confirms
+by `count == 0`, which a continuously-recording node never reaches; the suite has no guard against
+being handed a node with a backlog far outside what its items assume; and **the same file also fails
+intermittently for a reason that is NOT this one** -- a different item each run, never reproducible
+in isolation, three hypotheses tested and disproved. Only the count=13365 failure belongs to this
+entry. Do not let it absorb the others.
