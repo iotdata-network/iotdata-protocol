@@ -66,7 +66,7 @@
 | I.29 | an absent numeric column reaches a JSON reader as `0` | **resolved** 2026-12-08 -- `null`, Matt's call; one line in csv2json.js, 6 assertions, mutation-verified both ways (absence is null AND a real zero stays 0) |
 | I.30 | a node mid-dump is DEAF -- the pump never pauses for the queue, so a clear cannot reach it; plus nothing caps the store by records | **CLOSED 2026-12-08.** Waste gone + store capped (earlier); the PACING NUMBER settled as a conservative default on Matt's call: yield raised 1s -> **3s** every 4 chunks, because the lever is the LISTENING FRACTION `f = yield/(burst+yield)` and not whether a gap outlasts the gateway's 6-9s jitter -- 1s was a coin flip (~56%), 3s is ~79%. `air_timeout_s` is a TEST budget, not a ceiling on a dump. Both knobs `#ifndef`-overridable |
 | I.32 | "a diagnostics dump starves the GATEWAY's control plane" -- **PREMISE WITHDRAWN**: `ctrl=0` was the wrong counter (mesh frames on the air, not MQTT arrivals); requests do arrive, parse, stage and air during a dump | withdrawn 2026-12-08, same day it was filed. The real counter `ctrl{req=}` now exists. Open remnant: reachability under a SATURATED dump (23/min) is unmeasured |
-| I.31 | the relay reimplements the node layer, so the PLATFORM's counter set is structurally ZERO there -- and I.28 pointed the relay's STATUS `refused` at it, publishing 0 for every refusal | **defect fixed** 2026-12-08 (STATUS reads the relay's own counter; `node stat` field order aligned). The missing test -- assert the published `refused` MOVES -- and (a)/I.10 are open |
+| I.31 | the relay reimplements the node layer, so the PLATFORM's counter set is structurally ZERO there -- and I.28 pointed the relay's STATUS `refused` at it, publishing 0 for every refusal | **defect fixed** 2026-12-08 (STATUS reads the relay's own counter; `node stat` field order aligned). **The missing test now EXISTS and bites**: `node.status/the_refusal_count_moves` proved refused 1->2 then 2->3 on the relay. It needed a DISCRIMINATOR to do so -- sent as a bare `_control` it passed once a day and then failed accusing this entry of being unfixed (friction P.15) |
 
 ---
 
@@ -461,11 +461,36 @@ it: a bigger buffer or a smaller packet. Nothing asserted the old string, and `t
 > never about a system subject. Opening the 5V rail to a side Pi is not a fact about the recorder,
 > the node, or anything this protocol defines.
 >
-> **WHAT STILL HAS NO GUARD is the thing this entry is actually about:** nothing yet REFUSES a
-> system number to an application. The tree is now clean of instances, so a check that no
-> proprietary-range key is declared in the library -- and no application verb outside it -- would
-> hold the line rather than merely describe it. That is option 1/2's remaining merit and is
-> unbuilt.
+> **BUILT 2026-12-08, AND THE RULE CAME OUT DIFFERENT FROM EVERY OPTION ABOVE.** Matt's line:
+> *the platform may go on adding arbitrary OPTIONAL features, as long as it keeps their keys below
+> 0x80 and non-clashing; the app just includes them, for its config and control, and does as it
+> pleases with 0x80 and up.* That is neither option 1 (renumber everything the app registers) nor
+> option 2 (declare the range decorative): it says CONTROL's key space has **two owners**, and the
+> question for any given verb is WHOSE FEATURE IT IS, not who happens to register it.
+>
+> **BY THAT TEST BOTH EXISTING KEYS ARE THE PLATFORM'S**, which is the opposite of what I.18
+> concluded this morning. "Not the protocol's" does not make a thing "this application's": cart's
+> driver and its ELEVEN named CONFIG rows live in iotdata-platform, and measure's argument is an
+> `IOTDATA_NODE_SENSOR_MASK_*` -- also the platform's. An application that includes the cart should
+> send the same byte as every other, or `ctrl-send 0x01=01` means something different per node.
+> So they are allocated in `iotdata_node_control.h`'s registry **at the values they already had**:
+> a declaration move with NO WIRE CHANGE, nothing reflashed to keep talking.
+>
+> **WHAT HOLDS THE LINE** is `iotdata_node_control_init()`, the one seam every application's table
+> passes through, plus static asserts generated from the registry table:
+>
+>   - a CONTROL key must be one the platform allocated, or 0x80 and up (the app's own)
+>   - a SUBSYSTEM action (0x40..0x7F) registered by an application must be 0x80 and up
+>
+> The second is the shape the cart had until this morning -- `RECORDER/0x03`, beside the blackbox's
+> own three -- and the giveaway was always that the gateway, which has no cart, carried a wire
+> encoding for it. **Both asserts mutation-proved** (replace either with `(void)0` and
+> `test_node_control`'s new `test_key_ownership` fails), and the guard is covered permanently by
+> four cases including two fork death-tests, because a guard nobody tests is what I.10 is about.
+>
+> **STILL NOT GUARDED, deliberately:** nothing stops the LIBRARY allocating an action >= 0x80. It
+> is true today and the registry's own band asserts keep the platform half honest; the library's
+> actions are per-subsystem and a sweep there would be a lint, not a seam. Cheap if it ever matters.
 
 Raised 2026-11-25, from the audit finding S2 in `iotdata-testing/doc/node-tlvs.md`. S2 itself --
 "a request is modelled as a command" -- is closed as INTENDED: one verb rather than two is the
