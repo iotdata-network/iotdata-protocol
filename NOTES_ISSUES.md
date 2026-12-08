@@ -59,12 +59,12 @@
 | I.22 | PARTIAL is sent but never reassembled | open, knowingly deferred |
 | I.23 | the station shared the settings block's version | **resolved** 2026-12-07 |
 | I.24 | REQUEST wants SETTINGS' class/form shape | agreed, sequenced after I.17 |
-| I.25 | the CONFIG `written` scope | **defect fixed** 2026-12-07; what the scope should BE is open |
-| I.26 | a CONTROL command carries no reply, so REFUSED is unobservable | **BOTH cheap halves done** 2026-12-07 (console line, then the STATUS field); the REPLY is open |
+| I.25 | the CONFIG `written` scope | **DECIDED 2026-12-08**: documented as the last write's echo (internal to the write path); chosen-flag sequenced with the SETTINGS lift; differs-from-default ruled OUT because the store is dense. Patch half was done 2026-12-07. Removing the scope WORD is left open |
+| I.26 | a CONTROL command carries no reply, so REFUSED is unobservable | **CLOSED 2026-12-08**: both cheap halves built and the STATUS field proved to MOVE on silicon; the remaining reply half IS I.3's question, decided there. One question, one number |
 | I.27 | the cart's CONFIG block reaches nothing | **CLOSED 2026-12-08.** Matt chose per-row notify -- and the mechanism was already complete: the table names a notify per row and `config_apply()` calls it for every row NAMED AND MOVED. The relay already overrode mesh's and content's; the cart's was a third instance of that pattern, plus `cart_reconfigure()` and ONE builder shared by init and notify. ddup's four rows want the same two lines |
 | I.28 | the platform node layer's counters have no reader | **resolved** 2026-12-07 -- an accessor + a `node stat`; EIGHT counters, not the seven this entry listed. Its title and its "same spelling as the relay" claim are both WRONG, corrected in place 2026-12-08: see I.31 |
 | I.29 | an absent numeric column reaches a JSON reader as `0` | **resolved** 2026-12-08 -- `null`, Matt's call; one line in csv2json.js, 6 assertions, mutation-verified both ways (absence is null AND a real zero stays 0) |
-| I.30 | a node mid-dump is DEAF -- the pump never pauses for the queue, so a clear cannot reach it; plus nothing caps the store by records | **CLOSED 2026-12-08.** Waste gone + store capped (earlier); the PACING NUMBER settled as a conservative default on Matt's call: yield raised 1s -> **3s** every 4 chunks, because the lever is the LISTENING FRACTION `f = yield/(burst+yield)` and not whether a gap outlasts the gateway's 6-9s jitter -- 1s was a coin flip (~56%), 3s is ~79%. `air_timeout_s` is a TEST budget, not a ceiling on a dump. Both knobs `#ifndef`-overridable -- **and the DEAFNESS IS CONFIRMED under saturation 2026-12-08: the 3s yield pauses the BUILDER, not the radio; the over-air clear cannot reach a dumping node (console `boot` was the only door). Choice open: a yield that drains the tx queue, or accept local-door-only** |
+| I.30 | a node mid-dump is deaf, and the clear that would end the backlog cannot reach it | **FIXED AND PROVEN 2026-12-08**: three conservative knobs (queue depth 3, fill 75%, 10 frames/60s). Measured 0 of 15 replies before -> 11 of 11 frames received and 9 of 10 replies after, dump 23.4 -> 9/min. Mutation-proved, relay suite 853 |
 | I.32 | "a diagnostics dump starves the GATEWAY's control plane" -- **PREMISE WITHDRAWN**: `ctrl=0` was the wrong counter (mesh frames on the air, not MQTT arrivals); requests do arrive, parse, stage and air during a dump | withdrawn 2026-12-08, same day it was filed. The real counter `ctrl{req=}` now exists. Open remnant: reachability under a SATURATED dump (23/min) is unmeasured | **MEASURED 2026-12-08 (evening): under SATURATION (23.4/min) a node is DEAF -- 15 discriminated asks, all 15 staged AND aired by the gateway, 0 answered, `rx` unmoved on a validated counter. Not servicing order: they never arrive. I.30's title is confirmed, not withdrawn. Plus: the dump self-feeds ~6 records/frame with filter=off** |
 | I.31 | the relay reimplements the node layer, so the PLATFORM's counter set is structurally ZERO there -- and I.28 pointed the relay's STATUS `refused` at it, publishing 0 for every refusal | **defect fixed** 2026-12-08 (STATUS reads the relay's own counter; `node stat` field order aligned). **The missing test now EXISTS and bites**: `node.status/the_refusal_count_moves` proved refused 1->2 then 2->3 on the relay. It needed a DISCRIMINATOR to do so -- sent as a bare `_control` it passed once a day and then failed accusing this entry of being unfixed (friction P.15) |
 
@@ -1704,11 +1704,49 @@ they do not have the build and cannot diff a table against it. Three ways to ans
    manager may ask for -- it becomes an internal detail of the write path.
 
 (2) is the one worth having and the only one that needs a format change; (1) is nearly free and
-nearly right; (3) is honest and cheap. Not chosen here. **Sequenced after the SETTINGS lift**, which
+nearly right; (3) is honest and cheap.
+
+**DECIDED 2026-12-08 (Matt): (3) NOW, (2) AT THE SETTINGS LIFT.** `written` is documented in
+`iotdata_node_config.h` as what it is -- the last over-the-air write's echo, an internal detail of
+the write path -- so nothing is built on a wrong reading of the name. The chosen-flag goes in with
+the SETTINGS lift, which already needs an image format change; alone it would cost every node a
+reseed for one feature, and doing it twice is the thing worth avoiding.
+
+**AND (1) IS RULED OUT ON EVIDENCE, not taste.** The store is DENSE: `save()` writes every row and
+`load()` applies defaults then overwrites them, so a saved value is always present and
+differs-from-default compares it against the CURRENT build's default. Change a default and every
+untouched row still carrying the old one begins reporting as deliberately chosen. Nearly free and
+actively misleading is worse than absent. (The same density is why a new firmware default never
+reaches a saved node at all except through a magic bump -- worth remembering separately.)
+
+**THE PATCH HALF WAS ALREADY DONE** on 2026-12-07 and needed no decision: `apply` copies
+`u.touched[]` after a successful commit, so a wholly refused write names nothing.
+
+**NOT DONE, AND IT IS A SEPARATE CALL:** the scope WORD is still offered over the air and at the
+console. Option (3) as written says "stop offering it as a scope a manager may ask for", and that
+is a vocabulary change -- it touches the control tool's table and
+`node.config/config_written_scope_shows_what_moved`, which asserts the word works and passes. Since
+the word now answers correctly and is documented as internal, removing it is tidiness rather than a
+fix; it is left for Matt rather than taken on his behalf. **Sequenced after the SETTINGS lift**, which
 is already changing the image's magic -- a chosen-flag wants to land in the same format change
 rather than cost a second one.
 
-## I.26 -- a CONTROL command carries no reply, so REFUSED is unobservable and `stat_refused` is published nowhere
+## I.26 -- a CONTROL command carries no reply, so REFUSED is unobservable -- **CLOSED 2026-12-08, its remaining half IS I.3**
+
+> **CLOSED, AND NOT BY BUILDING THE MISSING PIECE.** Both cheap halves are done (2026-12-07): the
+> console's `node stat` line carries `refused`, and STATUS publishes it over the air -- and that
+> field was proved to MOVE on silicon later the same day (relay f1b, refused 1 -> 2 -> 3; it needed
+> a DISCRIMINATOR to prove it, see I.31 and friction P.15).
+>
+> **WHAT REMAINED WAS A REPLY FOR A COMMAND, AND THAT IS I.3'S QUESTION, DECIDED THERE.** I.3 --
+> "a command over the air is never acknowledged" -- was decided on 2026-12-08: the STATUS counter
+> triple is the answer for now and the ACK TLV is deliberately not opened. This entry asks the same
+> mechanism for a narrower reason (REFUSED specifically, rather than delivery in general), and the
+> narrower reason does not change the answer: there is no reply TLV, by decision.
+>
+> **ONE QUESTION, ONE NUMBER** (Matt, 2026-12-08). Tracking one unbuilt mechanism under two entries
+> is exactly the drift this document exists to prevent -- the two would be updated separately and
+> would disagree. If the ACK TLV is ever opened it reopens as I.3, where the decision lives.
 
 RAISED 2026-12-07, writing the first application CONTROL tests on a sensor and then finding that one
 coverage box could not be closed by any test, because the thing it asks for does not exist on the
@@ -2058,8 +2096,44 @@ the node is DEAF rather than deprioritising: the frames reach the air and never 
 air, and the air is what a saturated dump closes, so the verb that would end the backlog is exactly
 the verb that cannot arrive. Ending the measurement took `boot` at the relay's own console.
 
-**WHAT THAT SAYS ABOUT THIS ENTRY'S OWN FIX.** The 1s -> 3s yield is a real improvement and it is
-not sufficient: the yield's comment says it leaves "the scheduler alone", and that is what it hands
+**FIXED AND PROVEN ON THE BENCH, 2026-12-08 (Matt's design: three knobs, all conservative by
+default, all overridable).** The yield paces the BUILDER; what was missing was anything pacing the
+RADIO and anything capping air use over time. Three limits now, in the two places that own them:
+
+    RELAY_PAGED_QUEUE_MAX       3     app.c, at the `ready` seam -- never add a paged frame at or
+                                      above this absolute depth, so the radio actually goes quiet
+    RELAY_PAGED_QUEUE_FILL_PCT  75%   same seam -- nor past this share of the queue, whatever
+                                      BUFFER_QUEUE_TX_MAX is configured to; the stricter wins
+    NODE_PAGED_RATE_FRAMES      10    relay_node.h, beside burst/yield -- at most this many frames
+    NODE_PAGED_RATE_WINDOW_MS   60s   in any window of this length, which is the only limit that
+                                      still holds with an empty queue and every gap crossed
+
+THE QUEUE PAIR LIVES AT THE SEAM BECAUSE THE APP OWNS THE QUEUE, and it lands on dumps alone for
+free: `node_tick_paged()` is the only caller of `ready`, so single-frame reports are untouched. The
+rate cap lives with the pacing knobs because it needs `now_ms` and state, and it does NOT reset when
+a new paged report starts -- a cap a manager can clear by asking again is not a cap.
+
+WHY CONSERVATIVE DEFAULTS ARE THE RIGHT ASYMMETRY (Matt): a dump is diagnostics, its records are
+already durable in flash, nothing waits on them, and the only deadline is the store's own cap. The
+cost of too-fast is a node that cannot be told to stop; the cost of too-slow is waiting. So "send me
+a billion records" should take a very long time rather than cost the node its control plane, and an
+operator who needs it faster raises the knobs deliberately.
+
+    THE MEASUREMENT, same procedure as the one that found the deafness:
+
+                            before (23.4/min)        after (9/min, at the cap)
+      frames received        0 of 15 aired            11 of 11   (rx 1 -> 12)
+      requests served        --                       12
+      replies observed       0 of 15                  9 of 10
+      idle control           answered                 answered (rx 0 -> 1 on a fresh boot)
+
+EVERY DOWN FRAME ARRIVED AND WAS ANSWERED. The single "miss" is a reply that did not reach an 18s
+watch -- `requests=12` says the node served it -- so this is reachability restored, not improved.
+Covered by `test_a_dump_obeys_its_rate_cap` (relay suite 840 -> 853 checks) and mutation-proved:
+disable the cap and the suite fails, while a no-op mutation leaves it green.
+
+**WHAT THE OLD FIX DID AND DID NOT BUY.** The 1s -> 3s yield was a real improvement and was never
+sufficient: the yield's comment says it leaves "the scheduler alone", and that is what it hands
 back. The builder pauses; the radio keeps draining a queue that refuses three quarters of what the
 builder offers it. A gap in BUILDING is not a gap on the AIR. Two ways forward, and the choice is
 Matt's: a yield that waits for the tx queue to empty (so the gap is real), or an accepted rule that
