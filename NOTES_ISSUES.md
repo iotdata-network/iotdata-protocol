@@ -50,7 +50,7 @@
 | I.13 | a station in a diagnostic record is decimal | **resolved** 2026-12-07 |
 | I.14 | `blackbox_filter_clear()` cleared the mode too | **resolved** 2026-12-07 |
 | I.15 | a station filter did not persist | **resolved** 2026-12-06 |
-| I.16 | `IOTDATA_NODE_DIAG_*` is both a macro and a wire value | open; the deadline is the second wire value |
+| I.16 | `IOTDATA_NODE_DIAG_*` is both a macro and a wire value | **resolved** 2026-12-08 -- the wire family is `IOTDATA_NODE_DIAGNOSTICS_TYPE_*` now, named after its own key; 5 refs, 5 files, nothing on the air moved |
 | I.17 | the platform's own module rows live in CONFIG | open, deliberately deferred |
 | I.18 | the cart window is a RECORDER action and is not the recorder | open, small |
 | I.19 | `NODE/RESET` advertised and implemented nowhere | **built** 2026-12-07 |
@@ -62,9 +62,11 @@
 | I.25 | the CONFIG `written` scope | **defect fixed** 2026-12-07; what the scope should BE is open |
 | I.26 | a CONTROL command carries no reply, so REFUSED is unobservable | **BOTH cheap halves done** 2026-12-07 (console line, then the STATUS field); the REPLY is open |
 | I.27 | the cart's CONFIG block reaches nothing | **(2) and (3) resolved** 2026-12-07; the notify gap is open and wider than cart |
-| I.28 | the platform node layer's counters have no reader | **resolved** 2026-12-07 -- an accessor + a `node stat` in the relay's own spelling; EIGHT counters, not the seven this entry listed |
-| I.29 | an absent numeric column reaches a JSON reader as `0` | open, and it is the C decoder's own hardened case unhardened |
-| I.30 | a node mid-dump is DEAF -- the pump never pauses for the queue, so a clear cannot reach it; plus nothing caps the store by records | open 2026-12-07 -- found by a suite item that read as a broken clear |
+| I.28 | the platform node layer's counters have no reader | **resolved** 2026-12-07 -- an accessor + a `node stat`; EIGHT counters, not the seven this entry listed. Its title and its "same spelling as the relay" claim are both WRONG, corrected in place 2026-12-08: see I.31 |
+| I.29 | an absent numeric column reaches a JSON reader as `0` | **resolved** 2026-12-08 -- `null`, Matt's call; one line in csv2json.js, 6 assertions, mutation-verified both ways (absence is null AND a real zero stays 0) |
+| I.30 | a node mid-dump is DEAF -- the pump never pauses for the queue, so a clear cannot reach it; plus nothing caps the store by records | **HALF FIXED** 2026-12-08: the WASTE is gone (76% refused -> 0%, measured), the DEAFNESS is not (0 of 3 asks answered, relay heard 1). Different mechanism -- a dump never yields the radio -- and the pacing interval is a decision for Matt. Store cap is NOT settable (compiled out for esp-flash) |
+| I.32 | a diagnostics dump starves the GATEWAY's control plane (`ctrl=0` for six straight minutes) -- so NO node is reachable while ANY node dumps; the relay itself answers instantly when asked | open 2026-12-08 -- measured; `drop=0`/`buffers 1/160` say it is servicing order, not the radio |
+| I.31 | the relay reimplements the node layer, so the PLATFORM's counter set is structurally ZERO there -- and I.28 pointed the relay's STATUS `refused` at it, publishing 0 for every refusal | **defect fixed** 2026-12-08 (STATUS reads the relay's own counter; `node stat` field order aligned). The missing test -- assert the published `refused` MOVES -- and (a)/I.10 are open |
 
 ---
 
@@ -942,9 +944,29 @@ cross-reference at all.
 
 ---
 
-## I.16 Two families, one prefix: `IOTDATA_NODE_DIAG_*` is both a macro and a wire value
+## I.16 Two families, one prefix: `IOTDATA_NODE_DIAG_*` is both a macro and a wire value -- **RESOLVED 2026-12-08**
 
-**Status: OPEN, tracked rather than fixed** (doc/node.md finding 36, 2026-12-03). The five
+**THE SECOND OPTION, WHICH IS THE ONE THIS ENTRY PREFERRED.** `IOTDATA_NODE_DIAG_BLACKBOX` is
+`IOTDATA_NODE_DIAGNOSTICS_TYPE_BLACKBOX`: the family is named after the KEY it rides with
+(`IOTDATA_NODE_DIAGNOSTICS_TYPE`), so the two cannot drift apart, and `grep
+IOTDATA_NODE_DIAGNOSTICS_TYPE` now returns the key together with every value it can take -- which is
+the question a reader of the wire actually has. `IOTDATA_NODE_DIAG_*` is now exactly the platform's
+five instrumentation macros and nothing else.
+
+**FIVE REFERENCES IN FIVE FILES ACROSS FOUR REPOS**, which is the whole cost: the definition
+(`iotdata-library/iotdata_node.h`), three `iotdata_kvr_add_u8` call sites (platform runtime, the
+gateway's node, the relay's node), and the platform's own adjacency comment, which said "worth a
+second thought before that happens" and is now a note that it was had. `iotdata_node.h` is
+hand-written -- only `iotdata_fields*.h` are generated -- so this is an ordinary edit and
+`generate-check` is unaffected.
+
+**DONE BEFORE THE DEADLINE COMMIT AND THAT WAS THE POINT.** This entry set the deadline as the day
+somebody adds `IOTDATA_NODE_DIAG_FILE` from the wire spec, in a different repo, and finds it landing
+in the middle of five unrelated macros. Renaming one member costs five lines; renaming it while also
+adding a second member, in someone else's change, costs an argument about scope. Nothing on the air
+moved: the value is still `0x00` on the same key.
+
+**Status when filed: OPEN, tracked rather than fixed** (doc/node.md finding 36, 2026-12-03). The five
 instrumentation macros -- `IOTDATA_NODE_DIAG`, `_DIAG_SCHEDULE`, `_DIAG_CONSOLE`, `_DIAG_SETTINGS`,
 `_DIAG_TEXT` -- took that prefix when `IOTDATA_NODE_TRACE*` was renamed, and
 `iotdata-library/iotdata_node.h` already documents `IOTDATA_NODE_DIAG_*` as the DIAGNOSTICS TLV's
@@ -1546,6 +1568,20 @@ That is the same shape as **I.26** and probably wants the same answer.
 
 ## I.28 The platform node layer's counters are readable on no node but the relay -- **RESOLVED 2026-12-07**
 
+**THE TITLE IS WRONG AND SO IS ONE CLAIM BELOW, measured on the bench 2026-12-08 and left standing
+here rather than quietly edited.** They were readable on NO node, the relay included. What the relay
+prints is its own parallel set, which this entry knew about and still described as the same thing.
+Read `node stat` off f1b and off the platform formatter side by side:
+
+    relay     rx requests reports reports_failed commands unknown refused ignored
+    platform  rx requests reports reports_failed commands refused unknown windows
+
+`unknown` and `refused` are **in opposite order**, and the eighth field is a different counter of a
+different layer in each. So "one grep now reads a sensor and a relay" is not true: a positional
+reader gets two numbers swapped, and `windows` and `ignored` each exist on one side only. The
+remainder -- including the fact that the relay still has no door to the counters this entry added --
+is **I.31**, which is this entry's deferred deletion plus what the divergence turned out to be.
+
 **THE FIX IS A READER, NOT NEW STATE**, which is why this was worth doing before anything bigger:
 all eight counters were already maintained correctly and already correct. Nothing could obtain them.
 
@@ -1586,9 +1622,43 @@ the formatter's length and all eight names, the last refusal's words last and ab
 none, a too-small buffer, and the three bad-argument cases. Mutation-verified: deleting one line of
 the accessor fails three of them.
 
-## I.29 An absent numeric column reaches a JSON reader as `0`, and the C decoder was hardened against exactly that
+## I.29 An absent numeric column reaches a JSON reader as `0`, and the C decoder was hardened against exactly that -- **RESOLVED 2026-12-08**
 
-**Status: OPEN, a reader-contract decision** (found 2026-12-07 while fixing I.13). A blackbox record
+**`null`, AND MATT CHOSE IT.** An empty numeric column in `csv2json.js` is `null`, never `0`. The
+measured line from this entry now reads what it means:
+
+    FRX,1003:91,0x001,4661,,22   ->   {"station":"0x001","sequence":4661,"rssi":null,"len":22}
+
+**WHY NULL AND NOT THE OTHER TWO.** It is what JSON already means by "no value"; it is already what
+`JSON.stringify` does with the `NaN` a malformed column produces, so it adds no new shape to the
+output; and **arithmetic on it yields `NaN`, which is loud, where `0` is silently wrong**. Omitting
+the key says the same thing but breaks a reader walking `Object.keys` positionally, and a key that
+disappears cannot be a denominator -- the same argument that made I.26's `refused` go out at zero.
+Per-field C sentinels were the third option and the one this entry already argued against: they put
+per-field knowledge back into a reader whose whole design is to hold none.
+
+**ALL-WHITESPACE COUNTS AS ABSENT**, because `Number(' ')` is `0` as well -- the same bug one space
+further along.
+
+**THE FIXTURE HAD CARRIED THE EVIDENCE SINCE IT WAS WRITTEN.** `test/records.example.csv`'s second
+FRX line is `...,4661,,22`, an unmeasured rssi, and no assertion had ever looked at that column.
+That is exactly how `Number('') === 0` survived in a module that has a test suite. **PINNED by six
+assertions, and the pair that matters is two of them**: an absent reading is `null`, AND a present
+zero is still `0` -- a fix that turns absences into null and real zeros into null has replaced one
+silent lie with another. Mutation-verified in both directions: reverting the fix fails three,
+nulling real zeros fails the twin.
+
+**THE CONTRACT IS CONTAINED, which is why this was cheap.** One converter (`csv2json.js`, in the
+blackbox submodule) and one consumer (the control tool), which does
+`JSON.stringify(csvLineToJson(...))` and passes it straight through -- no arithmetic, no formatting.
+The C decoders were already correct; they were never the half that needed changing.
+
+**SCOPE NOTE:** this fixes every numeric column that may be absent at once, because the fix is in
+the one place that decides numeric-ness -- the FRX rssi, the ND station and trigger, the NDS key and
+the whole power family. Non-numeric columns and unknown tags' `_cols` are untouched: nothing claimed
+those were numbers.
+
+**Status when filed: OPEN, a reader-contract decision** (found 2026-12-07 while fixing I.13). A blackbox record
 writes an absent numeric field as nothing at all -- `",,"` -- which is the whole reason these records
 are CSV lines and not structs: the sentinel has to survive. The C decoders honour it, each with its
 own "unknown" (`iotdata_node_bb__field_num(in, idx, absent)`), and
@@ -1629,7 +1699,8 @@ dump-rate and not this bench's idle rate, and the count never fell. The store's 
 this from a blip into minutes of unreachability, and the store had got that big because nothing caps
 it by records -- `blackbox_bound` takes both a record and a byte cap and the relay sets neither.
 
-Two separable things, and the first is the one that matters:
+**(a) IS FIXED 2026-12-08. (b) IS TIDINESS. AND THIS ENTRY'S REMARK ABOUT THE STORE CAP IS WRONG --
+see the correction at the end.** Two separable things, and the first is the one that matters:
 
 **(a) THE PUMP DOES NOT PACE.** It builds a frame every main-loop pass whether or not the transmit
 queue can take one, so **76% of a long report's builds are refused** (measured: 1140 of 1502) and the
@@ -1654,6 +1725,200 @@ and three items failed as if the code were broken", with `reports=4604 reports_f
 three days later (1140 of 1502). Its workaround, "the whole file passes 17/17 on a relay whose store
 was cleared first", is this same lever stated from the other end: a small store makes the dump short.
 
+**FIXED 2026-12-08 -- (a), IN THE PUMP, WHICH IS WHERE THIS ENTRY SAID IT BELONGED.** A
+`node_ready_fn ready` seam on `node_state_t`, attached with `node_ready_attach()` exactly as
+`node_room_fn`/`node_room_attach` already were, answering one question: **will the transmit take a
+frame right now?** That is a different question from `room`, which asks how many BYTES the radio
+will carry -- and it is the one nobody was asking. `node_report_paged()` acquires a BUFFER before
+building, so "a report with nowhere to go is never built" was already true of the POOL; the queue is
+a separate resource and it is the one that saturated. Asked in both places: `node_report_pump()`
+before a continuation, `node_report_select()` before a first chunk. The relay binds it to
+`tx_count(&s_txq) < BUFFER_QUEUE_TX_MAX`.
+
+**TWO THINGS IN THE FIX ARE LOAD-BEARING AND NEITHER IS OBVIOUS:**
+
+1. **A PAUSED PUMP RETURNS `true`.** `node_tick()` reads the pump's answer as "did a frame go -- if
+   so, leave the scheduler alone this pass". Returning `false` would be honest about the frame and
+   wrong about the state: the scheduler would be free to start a new rule, and
+   `node_report_select()` is documented to let the newest caller TAKE the paged slot -- so a paused
+   dump would be **abandoned part-way** by the next rule that came due. `node_report_select()`
+   returns `false` for the opposite reason: nothing is in flight there, so there is no slot to
+   protect and the rule is simply still owed.
+2. **A PAUSE IS NOT A FAILURE**, which is why the check is in the pump and not inside
+   `node_report_paged()`. `stat_reports_failed` means "built, and then did not go" -- a defect
+   signal worth reading. Returning before the build leaves the counter, the two diagnostic records
+   and the record sweep all untouched, so **`reports_failed` means again what its name says**. That
+   is the number that read `3468` in finding 47 and made ordinary pacing look like thousands of
+   broken reports.
+
+**PINNED, 795 -> 821 CHECKS**, in `relay/test/test_node.c`. The assertion that matters is not "it
+did not send" -- that is cheap to achieve by sending nothing -- but **"it did not BUILD"**, and the
+only witness to a build is the recorder being read, so the test counts calls into the diag function
+across ten paused passes and requires zero. Plus: `reports_failed` does not move, the walk is still
+in flight after the pause, and **it resumes where it was** when the queue drains, which is the claim
+that makes pausing safe rather than merely cheap. Mutation-verified three ways: deleting the pump's
+check, deleting the select's check, and **flipping the pump's `true` to `false`** -- each fails a
+different assertion, the last one the slot-stealing hazard above.
+
+**THE RECEIVE-HALF MEASUREMENT BELOW WAS INVALID TWICE, AND THE INSTRUMENT WAS THE FAULT. Kept,
+because the correction is the lesson.** The probe asked the relay for `vers` three times during a
+dump and reported `0 of 3 answered, rx=1 requests=1` -- which I read, twice, as the node being deaf.
+**Identical command frames are DEDUPED** -- 30s by the target, a day by a relay holding one (I.8's
+discriminator) -- so three identical `vers` asks are ONE request. The gateway says so in its own log,
+in the word it chose:
+
+    10:09:20  node: down -> F1B (9 bytes, tracked, request)     <- ask 1
+    10:09:46  node: down -> F1B (9 bytes, duplicate, request)   <- ask 2
+    10:10:09  node: down -> F1B (9 bytes, duplicate, request)   <- ask 3
+
+So `rx=1 requests=1` was CORRECT BEHAVIOUR, not deafness, and it would have read `1` with no dump
+running at all. The number I built a conclusion on was a constant. **This is the same failure as
+I.31's `"refused":0`, twelve hours later and in the opposite direction: there I read a constant as a
+pass, here as a failure.** And the fact was already written down -- `down-retry-needs-discriminator`
+exists in memory precisely because this has cost time before. The probe now asks three DIFFERENT
+subjects (`vers`, `stat`, `cont`), which is three distinct frames and cannot dedupe.
+
+**AND THE DEAFNESS IS NOT THIS NODE'S AT ALL -- see I.32.** Measured properly (three DIFFERENT
+subjects, and an idle-bench control), the relay answers a request instantly when one reaches it; what
+fails is the GATEWAY's control plane, which reports `ctrl=0` for the whole length of a dump. So this
+entry's title is wrong about which node is deaf, and its receive half belongs to I.32.
+
+**THE YIELD STAYS, AND ITS JUSTIFICATION IS NOT THE DEAFNESS (Matt, 2026-12-08).** A diagnostics
+dump is the worst flooder this system has until CONTENT transfer arrives, and a shared medium needs
+a countermeasure against one node monopolising it whatever the symptom of the week is. That argument
+does not depend on any of the measurements above, which is what makes it the better one -- and it is
+the reason the burst/gap is worth having even though I.32 shows it does not restore reachability by
+itself. **CONTENT SHOULD REUSE THIS SEAM RATHER THAN INVENT ITS OWN:** `ready` plus a burst and a
+gap is exactly the shape a multi-frame transfer needs, and content's frames will be larger and more
+numerous than a dump's.
+
+**WHAT THAT MEANS FOR THE TWO CONCLUSIONS BELOW:** the cost half (76% -> 0% refused) is unaffected --
+those are the node's own counters over a whole dump and nothing about dedup touches them. The
+deafness half is **unknown, not disproved**: I never measured it. The yield (burst of 4, 1s gap,
+Matt's policy) is built, unit-tested and deployed, and whether it was needed is being measured now.
+
+**MEASURED ON f1b 2026-12-08 AFTER THE FIX -- the cost half, which stands.** Against a 5070-record
+store, one over-air DIAGNOSTICS dump:
+
+    reports built+sent during the run: 153
+    reports_failed during the run:     0        <- pre-fix: 1140 of 1502 (76%)
+    VERSION asked 3x during the dump:  0 answered
+    relay's own counters after:        rx=1 requests=1
+
+**THE COST HALF IS COMPLETELY FIXED.** Zero refused builds where three quarters used to be refused,
+so the record sweeps, the two diagnostics per refused pass and the ~3106-written-to-read-8055 are
+all gone. `reports_failed=0` across a whole dump is also the first time that counter has been
+readable as a defect signal rather than as pacing noise.
+
+**THE RECEIVE HALF IS NOT, AND THIS ENTRY'S PREDICTION WAS WRONG.** It said *"a pump that asked the
+queue first would leave receive windows AND cost a fraction as much"*. It costs a fraction as much;
+it leaves no receive windows. **`rx=1 requests=1` is the measurement that says so: of three
+requests, the relay HEARD one.** The other two never reached it at all.
+
+**WHY, AND THE MECHANISM IS DIFFERENT FROM THE ONE THIS ENTRY NAMES.** Pacing to the queue does not
+create listening gaps, because the queue DRAINS -- so there is nearly always room, the pump nearly
+always builds, and the node transmits chunk after chunk for the length of the dump. The fix made the
+dump **efficient**, not **polite**. The deafness was never caused by the wasted builds; it is caused
+by a dump that never yields the radio, and the wasted builds were a second, separate cost sitting on
+top of it. One measurement separates two things that looked like one.
+
+**SO WHAT IS STILL OPEN IS A PACING POLICY, AND IT NEEDS A NUMBER NOBODY HAS MEASURED.** A dump has
+to yield the radio periodically -- a minimum gap between chunks, or N chunks then a listening pause
+-- and how long depends on what a request needs to get in: this bench's sensors listen 30s in every
+60, the gateway's drain jitter is 6-9s, and `air_timeout_s` is 360. Choosing that interval is a
+decision about how much slower a dump may be in exchange for staying reachable, which is Matt's to
+make and not mine to invent. **Recorded rather than guessed.**
+
+**AND THE STORE-CAP REMARK IN THIS ENTRY IS WRONG, which is worth more than the remark was.** It
+says *"nothing caps it by records -- `blackbox_bound` takes both a record and a byte cap and the
+relay sets neither"*, implying the relay need only set them. It cannot:
+**`blackbox__enforce_bound()` is compiled only when `BLACKBOX_PERSIST == BLACKBOX_PERSIST_NONE`**,
+and `iotdata_node_diagnostics.h:99` pins every node on this platform to `BLACKBOX_PERSIST_ESP_FLASH`.
+So `blackbox_bound()` would set the fields, `diag stat` would print `bound=N rec` -- and **nothing
+whatever would enforce it**, which is worse than leaving it unset, because the store would then look
+bounded. Capping a flash-backed store is real work in the blackbox submodule (the backend has to
+evict or rotate on flush), not a line in the relay's init. **RESOLVED 2026-12-08, and the self-writing part is NOT a defect.** Matt's correction: if the
+recorder is capturing the tags a dump produces then a dump records itself, inherently -- that is for
+an operator to understand and manage, not something to engineer away. I had called it "a feedback
+loop with no ceiling", which wrongly implied a bug. The missing thing was never the behaviour, it
+was the CEILING, and an operator's choice of where to put it.
+
+> **THREE LINKS OF A FOUR-LINK CHAIN WERE ALREADY BUILT.** The config row BLACKBOX_MAX_RECORDS
+> (0x49, U32, 0..1000000, "records to keep before the oldest goes") has existed all along, settable
+> over the air; so has an `#ifndef` build-time default; and the gateway already reads the row into
+> its diagnostics conf. What was missing: **the esp32 apps never set it** (so always 0), **esp-flash
+> never enforced it** -- accepted from config, printed in `bb stat` as `bound=`, and ignored -- and
+> **a change only took effect at the next boot**.
+>
+> So `bound=0rec/0b` was a control that did nothing, which is this file's recurring shape (I.28,
+> I.31): a value that looks like a setting and is inert.
+>
+> **THE FIX, three parts.** `blackbox__flash_cap()` drops whole oldest sectors until the count fits,
+> reusing the eviction the wrap path already did. Eviction is SECTOR-granular because a sector is
+> the smallest thing NOR can erase, so the count settles BELOW the cap; and it does NOT erase --
+> advancing `oldest_sec` is what makes the records gone, and the sector is erased anyway when the
+> write head arrives, so erasing early would just spend flash wear. A build-time ceiling of 4000
+> (IOTDATA_NODE_DIAGNOSTICS_MAX_RECORDS) means a node wanting the whole partition now sets 0
+> DELIBERATELY rather than getting it by omission. And `iotdata_node_diagnostics_bound()` applies a
+> change at once, which is what makes 0x49 an operator control rather than a startup value.
+>
+> **HARDWARE PROOF on the relay**, the same box that read `bound=0rec/0b` and 15325 records all day:
+>
+> ```
+> before:  count=15325  bytes=737575  bound=0rec/0b
+> after:   count=3973   bytes=161307  bound=4000rec/0b
+> ```
+>
+> `3973` rather than `4000` IS the sector granularity, visible: the design says the count settles
+> below the cap, and it did. One caveat recorded: the first append after LOWERING a cap does all the
+> eviction in one pass (here ~133 sectors walked), so it is lumpy.
+>
+> **AND THAT PROOF WAS INCOMPLETE, WHICH BROKE THE DUMP FOR AN HOUR.** It showed the cap TRIMMED;
+> it never showed the store was still READABLE afterwards. It was not. A store sitting at its cap
+> truncated its own dump to **21 records of 3972** -- because a walk starts at the OLDEST record,
+> the owner writes records while it walks (a dump records itself, inherently), the count crosses the
+> cap mid-walk, and eviction takes exactly where the cursor is. The walk's own termination test is
+> "the next sector is the oldest sector, so I have been all the way round", which an evicted cursor
+> satisfies, so the reader was told the dump had ENDED NORMALLY. Checking the mechanism changed and
+> not the operation it serves is the same error as asserting a value instead of a delta.
+>
+> **THE FIX TOOK TWO GOES, AND THE FIRST ONE MEASURED CLEAN ON THE HOST AND CHANGED NOTHING ON
+> HARDWARE (23 records of 4006).** There are **two independent walkers** of this store: the console
+> dump, which is the recorder's own and which `dump.active` reports; and the OVER-AIR dump, which
+> belongs to the node layer, pages a frame at a time with its cursor in an `iotdata_node_partial_t`,
+> and never passes through the recorder at all. The first fix held the cap around the console walker
+> -- the one that was not in the measurement.
+>
+> **AND THE HOLD IS RECOMPUTED FROM STATE EVERY TICK, NOT REFERENCE-COUNTED**, via a predicate the
+> app installs (`iotdata_node_diagnostics_walking_set`; the relay answers
+> `paged_subject != NODE_PAGED_IDLE`). Reference counting is the obvious design and the wrong one:
+> an over-air walk can be ABANDONED -- the gateway just stops asking for pages -- so a hold taken at
+> the start would never be dropped and the bound would be silently gone for the rest of the boot. A
+> predicate asked every tick can be wrong for at most one tick.
+>
+> **WHAT THE HOLD CANNOT DO**, and the entry should not be read as claiming: it does not stop the
+> PARTITION wrapping. If a walk is slow enough and the writing heavy enough that the head comes all
+> the way round, those records are genuinely gone, and I.11's "short" reporting is the honest answer.
+>
+> **TWO MORE BUGS THE HOST TEST CAUGHT**, which is what it is for: (1) skipping the erase on cap
+> eviction was WRONG -- the wrap path also discounts a sector's records when it advances over one, so
+> a sector left intact got subtracted TWICE and `count` drifted from the truth; sectors behind
+> `oldest_sec` must be erased because the accounting says they are empty. (2) The invariant
+> `count == readable`, which the wrap case has always asserted, now has a cap case asserting it too.
+> The test is self-calibrating (fill unbounded, measure what the partition holds, size the cap from
+> that) after a first version guessed the cap from one record's length, got the whole partition, and
+> "trimmed to 1 record" while calling it a pass.
+
+**AND I.32 PUT THE URGENCY BEHIND IT, after I had argued it away.** I wrote here that a cap mattered
+less once (a) was fixed, because a large store would make a dump long rather than deafening. I.32
+says the dump takes out the GATEWAY's control plane for its whole duration -- so **outage length is
+directly proportional to store size**, and the cap is back to being the lever that bounds it.
+
+**AND THE STORE GROWS BY ITSELF, MEASURED TODAY: 4335 records this morning -> 15325 by afternoon,
+roughly 5000 per dump**, because a dump writes its own instrumentation while it reads. So each
+measurement lengthens the next one's outage. That is a feedback loop with no ceiling in it, on a
+store whose cap is compiled out.
+
 **WHAT IT COST:** a system-suite item (`node.diagnostics/the_filter_decides_what_is_stored`) failed
 with "the store did not clear", which reads like a broken clear and was not one. Three things fall
 out of that, all recorded in `iotdata-testing/doc/node.md` as findings 50-52: `diag_clear` confirms
@@ -1662,3 +1927,150 @@ being handed a node with a backlog far outside what its items assume; and **the 
 intermittently for a reason that is NOT this one** -- a different item each run, never reproducible
 in isolation, three hypotheses tested and disproved. Only the count=13365 failure belongs to this
 entry. Do not let it absorb the others.
+
+## I.31 The relay reimplements the node layer, so the platform's counters are dead there -- and STATUS was pointed at them -- **DEFECT FIXED 2026-12-08**
+
+**FOUND BY THE HARNESS, NOT BY READING IT (2026-12-08).** P.3's state capture fired on its first
+real failure and put the relay's counters next to the gateway's own view of the same instant:
+
+    relay   node: rx=0 requests=0 reports=3 reports_failed=0 commands=0 unknown=0 refused=0 ignored=0
+    gateway netw: F1B relay rssi=-28dBm age=58s tx=840(gap=426,1.8/min) beacons=176 fwd=633(1.3/min)
+
+`rx=0` on a node that has transmitted 840 frames and forwarded 633 is not a contradiction -- they
+are two layers -- but **nothing in either line says so**, and that is the defect. `node_state_t`
+(the relay's mesh engine, `relay_node.h:173`) and `iotdata_node_t` (the platform node it drives,
+held as `inode`) each carry `stat_rx stat_requests stat_reports stat_commands stat_unknown` plus
+`stat_reports_failed` and `stat_refused`. **Five names identical, two layers, one verb.**
+
+**WHAT THIS COSTS, and it is three things:**
+1. **A reader cannot tell which layer answered.** Same verb, same words, same node.
+2. **The platform node's counters are unreachable on the relay.** I.28 added the reader precisely to
+   make them readable; `app_console.h:60` answers `node stat` from `s_node` first, so on the relay
+   the new reader is never reached. The node with BOTH layers is the only one that can show neither
+   clearly.
+3. **The test harness anchors on these names.** `counter_of "$line" rx` is name-matched and
+   layer-blind, so an assertion written against a sensor reads a different counter on the relay and
+   passes or fails for a reason that is nowhere near what it claims.
+
+**AND I.26's `refused` IS ALREADY SPLIT ACROSS THE TWO.** I.28 made the relay's STATUS take its
+refusal count from the PLATFORM counter, deliberately, so the wire and the console would not
+disagree -- but the console still prints the relay's own. So `refused` on f1b's console and
+`"refused"` on f1b's STATUS are two different numbers today, which is the disagreement I.28 set out
+to prevent, surviving in the half it did not change.
+
+---
+
+**EVERYTHING ABOVE THIS LINE HAS THE SYMPTOM RIGHT AND THE MECHANISM WRONG, and the correction is
+the actual finding. 2026-12-08, same day.** I started to implement (b) -- swap `node stat` on the
+relay to answer from the platform node -- and checked, before trusting it, whether the platform's
+counters have any VALUE on that node. They do not:
+
+**THE RELAY REIMPLEMENTS THE NODE LAYER, SO THE PLATFORM'S COUNTER SET IS STRUCTURALLY ZERO THERE.**
+Eight platform functions increment a counter -- `iotdata_node_on_frame`, `_process_request`,
+`_process_control`, `_process_config`, `_process_settings`, `_do_action`, `_report_paged`,
+`_window_begin`. **The relay calls none of them.** Measured, not inferred: `grep -c` over
+`relay/main/` returns 0 for all eight. It uses `iotdata_node_t` for identity and
+`iotdata_node_build()`, and does receive, request, control and report itself in `relay_node.h`.
+
+So this was never "two layers counting the same events, one verb". It is **one live set and one dead
+set**, and the relay's is the live one. `node stat` was ALWAYS reporting the only counters that
+exist on that node, and swapping it would have printed eight zeros forever and broken every suite
+reading a delta through `node_counters()` (test_03, test_15).
+
+**AND THAT MAKES I.28 A REAL DEFECT, NOT A WRONG CLAIM.** I.28 moved the relay's STATUS `refused` to
+the platform's counter, on the stated grounds that *"the platform's is the one the node layer
+increments"*. On this node it is not. So **the relay published `refused: 0` for every refusal it
+made**, from I.28 landing until this fix -- which is exactly the defect I.26 exists to cure,
+reintroduced on one node by the fix for it.
+
+**IT PASSED ITS HARDWARE CHECK BECAUSE THE BUG AND THE PASS LOOK IDENTICAL.** I read `"refused":0`
+off the wire from the real gateway and reported it as proof the field worked. It was 0 because it
+can never be anything else. **A zero from a counter that has never moved cannot be told from a zero
+from a counter that cannot move** -- which is the whole argument for asserting that a counter MOVES
+rather than that it has a value, the rule this suite already states and this check did not follow.
+
+**WHAT ACTUALLY LANDED 2026-12-08:**
+- **`relay_node_status()` publishes `s_node.stat_refused`**, the relay's own, incremented in three
+  places in `relay_node.h` and the only account of a refusal that node has. The wire and the console
+  now agree because they read the SAME number -- which is what I.28 wanted; it named the wrong one.
+- **`node stat` keeps the relay's counters and the FIELD ORDER is aligned** to
+  `iotdata_node_counters_str()`: `refused` and `unknown` were swapped between the two, so a
+  POSITIONAL reader got two numbers the wrong way round between a sensor and this relay. Name-matched
+  readers (`counter_of`) were always fine, which is why nothing caught it.
+- `ignored` stays last and is this layer's alone -- a frame that is someone else's, offered to the
+  hold table rather than answered -- where the platform's eighth is `windows`, which a node that
+  never sleeps does not keep. **`mesh stat` was built and then removed**: with the platform's set
+  dead, a second verb would have printed the same numbers twice.
+
+**THE COVERAGE HOLE THAT LET I.28 THROUGH IS STILL OPEN.** `relay_node_status()` is `static` in
+`app.c`, so no unit test can reach it, and **no system item asserts that the relay's published
+`refused` ever MOVES** -- the one assertion that separates a real counter from a constant. That test
+is the honest completion of this entry and is not written yet. Stimulus: `NODE/RESET`
+(`IOTDATA_NODE_ACTION_NODE_RESET`) with a wrong identity token, which is refused by name and does
+not reboot.
+
+**AND (a), THE DELETION, IS NOW A DIFFERENT QUESTION THAN IT LOOKED.** It is not "delete the
+duplicate"; it is "the relay does not use the platform's node layer at all, so should it hold an
+`iotdata_node_t` whose counters are dead?" That is **I.10** exactly -- a platform rule not in force
+on the relay until written twice -- and it is the real end state. It needs a flash and a decision
+about whether the relay adopts the platform's receive/report paths or declares that it does not.
+
+---
+
+**WHAT WAS WRITTEN WHEN THIS WAS FILED, kept because the correction above is only legible against
+it:** (b) was to be the cheap half -- `mesh stat` for the relay's set, `node stat` from the platform
+-- on the belief that both sets were live and the verb was merely ambiguous.
+
+**THE DECISION THIS STILL NEEDS for (a)** (it was not obvious and should not be guessed):
+- **(a) Delete the relay's parallel set** and let the platform's reader answer, moving the two mesh
+  fields (`ignored`, and whatever else is genuinely the mesh's) to a `mesh stat`. This is I.28's
+  deferred step and the I.10 reduction; it is also the only option that ends the ambiguity rather
+  than labelling it.
+- **(b) Keep both and name them apart** -- `node stat` for the platform layer, the relay's under
+  `mesh stat` -- which is cheap and leaves two counters of the same event in the firmware.
+- **(c) Keep both and print both**, labelled. Honest, and the widest line.
+
+**(a) is the one worth doing** and it is the one with a flash behind it, so it is not a tidy-up to
+be slipped into another change. The cheap half of (b) -- stop `node stat` meaning two things -- is
+available immediately and would make the suite's own assertions mean what they say.
+
+**NOT A REGRESSION AND NOT URGENT.** Both layers have always counted correctly; what is wrong is
+that one verb reports one of them and the suite cannot tell. Nothing on the air is affected: STATUS
+already takes the platform's number.
+
+## I.32 A diagnostics dump starves the GATEWAY's control plane, so nothing can be asked of any node while one runs
+
+**MEASURED 2026-12-08, and it is a different node and a different mechanism from I.30, which is why
+it is its own entry.** I.30 says "a node mid-dump is deaf" and means the relay. The relay is not the
+problem:
+
+    idle bench, one ask:        -> iotdata/manage/req {"cmd":"vers","target":3867}
+                                <- iotdata/manage/from/F1B {"tlv":"version", ...}   INSTANT, full reply
+    during a dump, 3 asks:      0 of 3 answered, and the relay's own rx DID NOT MOVE (1 -> 1)
+    the gateway's stat lines:   ctrl=0, ctrl=0, ctrl=0, ctrl=0, ctrl=0, ctrl=0   (six consecutive minutes)
+                                okay=23/min, acks=23/min, drop=0, buffers 1/160, mqtt{up, disconnects=0}
+
+**`ctrl=0` IS THE WHOLE FINDING.** The gateway did not *fail* to deliver the requests -- it never
+staged them. In an earlier run on an otherwise idle bench the same probe produced
+`ctrl: vers target=F1B ... (staged 1)` followed by `node: down -> F1B`, so the path works. Under a
+dump the gateway is receiving ~23 frames/min, ACKing every one, and republishing each to MQTT, and
+its control-request servicing gets no turn. **The relay never goes deaf; it never gets asked.**
+
+**SO THE CONSEQUENCE IS WIDER THAN I.30's.** It is not "this node is unreachable while it is
+dumping"; it is **"no node is reachable while ANY node is dumping"**, because the one gateway is the
+only door to the fleet. A dump is therefore a fleet-wide control-plane outage for its duration, and
+on a 9842-record store that is minutes.
+
+**NOT CAUSED BY AIR SATURATION ALONE, on the evidence.** `drop=0` and `buffers{1/160}` throughout --
+the gateway is not losing frames or running out of buffers, it is simply not getting to the control
+path. That points at its own loop/servicing order rather than at the radio, and it means I.30's
+yield (burst of 4, then 1s) does not fix it: the relay pausing does not give the gateway a turn it
+is not taking. **Worth confirming before designing anything: whether the MQTT subscribe callback is
+being serviced at all during a dump, or whether it is serviced and the ctrl staging is what starves.**
+
+**WHAT MADE IT FINDABLE, and it is the second time today.** The first two attempts at this
+measurement were invalid: three IDENTICAL `vers` asks, which dedupe to one request (I.8), so
+`rx=1 requests=1` was a constant I twice read as a result. The fix was three DIFFERENT subjects --
+and then the control measurement I should have taken first, *does the probe work with nothing
+running*, which took one command and would have caught it immediately. **A probe with no idle
+baseline is not an instrument.**
