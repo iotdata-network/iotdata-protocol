@@ -37,22 +37,22 @@
 |---|---|---|
 | I.1 | mesh beacon interval is a fleet-wide constant | **resolved** 2026-09-28 |
 | I.2 | DIAG is cargo inside FORWARD | open |
-| I.3 | a command over the air is never acknowledged | open |
+| I.3 | a command over the air is never acknowledged | **DECIDED 2026-12-08: the STATUS counter triple (already built) is the answer for now.** The ACK TLV is deliberately not opened before deployment: a new reply direction needs a loss story, and an identical retry is a DUP for a day (I.8) |
 | I.4 | a node disowns its own broadcast, a relay hands it back | parked |
-| I.5 | a TLV's admissible length vs what a packet can carry | answered; the error WORDING is open |
-| I.6 | the protocol/application line in CONTROL's number space | open |
+| I.5 | a TLV's admissible length vs what a packet can carry | answered; **the error WORDING is fixed too, 2026-12-08** -- one code, two shortfalls, now worded for both |
+| I.6 | the protocol/application line in CONTROL's number space | open -- but its **one instance is gone** 2026-12-08 (I.18: the cart is an `_APP` key, so the sub-question dissolved at its premise). What is unbuilt is a CHECK that refuses a system number to an application |
 | I.7 | a node states a receive window it does not keep | open |
 | I.8 | a retry needed a DISCRIMINATOR | **half resolved** 2026-12-07; the gateway still ignores its own verdict |
 | I.9 | no node states which TLV types it accepts | open |
-| I.10 | a platform rule is not in force on the relay until written twice | open -- and see I.19 for the first fix built to its shape |
+| I.10 | a platform rule is not in force on the relay until written twice | **BUILT 2026-12-08**: `IOTDATA_NODE_LAYER_DUTIES` + `_DECLARE(n)`, a static assert on the count of duties a substituting layer has answered. Found two defects on the way -- `build_missing()` could not detect a hole, and the GATEWAY had I.7(d) as well |
 | I.11 | a diagnostics dump writes to the store it is reading | **resolved** 2026-12-07 -- a snapshot bounds the walk, AND a finished walk releases the slot; the first alone was not enough |
-| I.12 | does a flash-backed store recover the pool a panic left behind | open, and the one with the most consequence |
+| I.12 | does a flash-backed store recover the pool a panic left behind | **ANSWERED + the remnant BUILT 2026-12-08.** Panic: YES (RTC pool adopted). Brownout: NO, so a record TYPE now declares `critical` and is written through -- `LC` and `PWE` marked, and a critical insert checkpoints the whole staged pool. Did not need the panic firmware |
 | I.13 | a station in a diagnostic record is decimal | **resolved** 2026-12-07 |
 | I.14 | `blackbox_filter_clear()` cleared the mode too | **resolved** 2026-12-07 |
 | I.15 | a station filter did not persist | **resolved** 2026-12-06 |
 | I.16 | `IOTDATA_NODE_DIAG_*` is both a macro and a wire value | **resolved** 2026-12-08 -- the wire family is `IOTDATA_NODE_DIAGNOSTICS_TYPE_*` now, named after its own key; 5 refs, 5 files, nothing on the air moved |
 | I.17 | the platform's own module rows live in CONFIG | open, deliberately deferred |
-| I.18 | the cart window is a RECORDER action and is not the recorder | open, small |
+| I.18 | the cart window is a RECORDER action and is not the recorder | **FIXED 2026-12-08** -- and not with a subject: it is the relay's own application CONTROL key `0x01`, which is what `_APP` already meant. RECORDER 0x03 freed, the platform's two NAMES deleted, `cart open\|close` added to the relay's console. Also settles I.6's open sub-question |
 | I.19 | `NODE/RESET` advertised and implemented nowhere | **built** 2026-12-07 |
 | I.20 | `iotdata_node_control_init()` has no production caller | **resolved** 2026-12-07: kept and documented |
 | I.21 | a report is sized to the PROTOCOL's maximum, not the RADIO's | **resolved 2026-12-07** -- an accessor beside the transmit; its non-convergence claim belonged to I.11 |
@@ -65,7 +65,7 @@
 | I.28 | the platform node layer's counters have no reader | **resolved** 2026-12-07 -- an accessor + a `node stat`; EIGHT counters, not the seven this entry listed. Its title and its "same spelling as the relay" claim are both WRONG, corrected in place 2026-12-08: see I.31 |
 | I.29 | an absent numeric column reaches a JSON reader as `0` | **resolved** 2026-12-08 -- `null`, Matt's call; one line in csv2json.js, 6 assertions, mutation-verified both ways (absence is null AND a real zero stays 0) |
 | I.30 | a node mid-dump is DEAF -- the pump never pauses for the queue, so a clear cannot reach it; plus nothing caps the store by records | **HALF FIXED** 2026-12-08: the WASTE is gone (76% refused -> 0%, measured), the DEAFNESS is not (0 of 3 asks answered, relay heard 1). Different mechanism -- a dump never yields the radio -- and the pacing interval is a decision for Matt. Store cap is NOT settable (compiled out for esp-flash) |
-| I.32 | a diagnostics dump starves the GATEWAY's control plane (`ctrl=0` for six straight minutes) -- so NO node is reachable while ANY node dumps; the relay itself answers instantly when asked | open 2026-12-08 -- measured; `drop=0`/`buffers 1/160` say it is servicing order, not the radio |
+| I.32 | "a diagnostics dump starves the GATEWAY's control plane" -- **PREMISE WITHDRAWN**: `ctrl=0` was the wrong counter (mesh frames on the air, not MQTT arrivals); requests do arrive, parse, stage and air during a dump | withdrawn 2026-12-08, same day it was filed. The real counter `ctrl{req=}` now exists. Open remnant: reachability under a SATURATED dump (23/min) is unmeasured |
 | I.31 | the relay reimplements the node layer, so the PLATFORM's counter set is structurally ZERO there -- and I.28 pointed the relay's STATUS `refused` at it, publishing 0 for every refusal | **defect fixed** 2026-12-08 (STATUS reads the relay's own counter; `node stat` field order aligned). The missing test -- assert the published `refused` MOVES -- and (a)/I.10 are open |
 
 ---
@@ -189,6 +189,25 @@ next move -- check the build flags, reflash -- is wrong in one of those two case
    to extend, and a refusal is exactly the kind of thing it exists to remember. Costs nothing new
    in the protocol; costs a diagnostics pull to find out, and says nothing on a node built without
    the recorder.
+
+### **DECIDED 2026-12-08 (Matt): option 1/2 — the counters, and no reply on the air yet**
+
+The counter route is **already built and working**, which is what makes this the cheap answer rather
+than the lazy one: `commands`, `refused` and `unknown` are in STATUS's node group (I.26's second
+cheap half), the relay reports its own `refused` correctly since I.31, and a manager diffs the triple
+across two reports. So "did my command land, and was it refused" IS answerable today -- just not
+"which of the two commands in that frame".
+
+**What is deliberately NOT being built, and why it stays written down:** the ACK TLV (option 3) is
+exact, and it is also a new TLV, the FIRST reply direction for an exchange that has been one-way
+since it was designed, and a question nobody has answered about what happens when the ack is the
+frame that gets lost. That last part is the real cost: an unreliable acknowledgement invites a retry,
+and a retry of an identical command is a DUP for a day (I.8) unless every retry discriminates. Not
+worth opening before the deployment.
+
+**Revisit when:** a single frame routinely carries more than one CONTROL key (the counters stop being
+enough the moment *which one* matters), or when CONTENT's transfer needs a reply direction anyway --
+at which point the loss semantics get answered once, for both.
 
 ### What it costs to leave
 
@@ -394,12 +413,18 @@ Three sibling codes that raised nothing and marked nothing were removed the same
 `TLV_UNMATCHED`, `TLV_KV_MISMATCH` and `TLV_VALUE_HIGH`, all describing validation of the KV
 payloads that was never written.
 
-### What is still open
+### The wording — **FIXED 2026-12-08**
 
-`IOTDATA_ERR_BUF_TOO_SMALL` reads "Buffer too small for minimum packet". For this case the packet
-is over a maximum rather than under a minimum, so the words mislead even though the code is
-right. The message is shared with the genuine below-minimum uses, so it wants rewording to cover
-both rather than a second code.
+`IOTDATA_ERR_BUF_TOO_SMALL` read "Buffer too small for minimum packet", and one code is raised by
+two different shortfalls: a buffer under the minimum a packet can possibly need (`buf_size <
+IOTDATA_HEADER_BITS / 8 + 1`, one site) and a buffer that ran out while this packet's content was
+written (every other site, and the common one) -- which is an OVER-a-maximum case the words
+described as its opposite.
+
+Now: **"Buffer cannot hold the packet (under the minimum, or out of room for its content)"**. A
+rewording rather than a second code, because a reader of either case needs the same thing done about
+it: a bigger buffer or a smaller packet. Nothing asserted the old string, and `test-failures`
+(81/81) plus `test-suites` (24/24) pass.
 
 ---
 
@@ -426,6 +451,21 @@ both rather than a second code.
 > refuses a system action number to an application. So the split settled WHERE THE AXES ARE and
 > left the numbering question below it open -- which is option 1 or 2 on its own merits, and the
 > "What is still open" note at the end of this entry stands unchanged.
+
+> **AND THE ONE INSTANCE IS GONE, 2026-12-08 (with I.18).** The last system action number declared
+> for a feature one application has -- `ACTION_DIAG_CART_ENABLE` -- is deleted, and the answer was
+> not a proprietary subject or a proprietary action. **It is `_APP`: the CONTROL TLV with a key the
+> application owns**, which this header had already specified as the home for an application verb
+> and which nobody had used for a second key. The sub-question "proprietary SUBJECT or proprietary
+> ACTION for an application verb about a system subject" dissolves at its premise: the verb was
+> never about a system subject. Opening the 5V rail to a side Pi is not a fact about the recorder,
+> the node, or anything this protocol defines.
+>
+> **WHAT STILL HAS NO GUARD is the thing this entry is actually about:** nothing yet REFUSES a
+> system number to an application. The tree is now clean of instances, so a check that no
+> proprietary-range key is declared in the library -- and no application verb outside it -- would
+> hold the line rather than merely describe it. That is option 1/2's remaining merit and is
+> unbuilt.
 
 Raised 2026-11-25, from the audit finding S2 in `iotdata-testing/doc/node-tlvs.md`. S2 itself --
 "a request is modelled as a command" -- is closed as INTENDED: one verb rather than two is the
@@ -705,8 +745,9 @@ rather than whether the key encodes.
 
 ## I.10 A platform rule is not in force on the relay until somebody writes it there a second time
 
-**Status: OPEN -- a design question, not an edit** (doc/node.md finding 35). The relay is not an
-application on the platform; it is a LAYER over it. `relay_node.h` has its own `node_report_paged`
+**Status: BUILT 2026-12-08 -- the seam exists, and it found a defect before it had ever failed a
+build.** Matt chose the build-time assert. The relay is not an application on the platform; it is a
+LAYER over it. `relay_node.h` has its own `node_report_paged`
 -- its own builder dispatch, its own buffer pool, its own transmit -- and its own radio seam.
 
 **The evidence is three separate findings that are all this one fact:**
@@ -721,10 +762,41 @@ Nothing makes the two agree, and the same gap has produced a surprise four times
 instrumentation is written in both places with a comment in each pointing at the other, which is the
 best that can be done without a seam.
 
-**The decision:** what shape of seam a layer cannot forget. The candidates are to make the platform's
-`report_paged` callable by a layer that substitutes only its transmit, or to make the platform assert
-at build time that a layer has provided each hook it is replacing -- both of which are real changes
-to how the relay is built.
+**WHAT WAS BUILT: `IOTDATA_NODE_LAYER_DUTIES`, an X-macro list of what a substituting layer owes,
+and `IOTDATA_NODE_LAYER_DECLARE(n)` which static-asserts the count a layer says it has answered.**
+Five duties: BUILD_TABLE, RECEIVE_WINDOW, DOWN_VERDICT, PAGED_REPORT, COUNTERS. The relay and the
+gateway each answer all five in a comment beside their build table. Mutation-proved: adding a sixth
+duty stops the relay compiling, and the assert's message says to read the list and either implement
+the new duty or write down why it does not apply.
+
+**IT DELIBERATELY DOES NOT CHECK THE ANSWERS.** "Honours the down verdict" is a semantic claim no
+macro can verify, and a seam that pretended to verify it would be the third thing in that file that
+reads as implemented and is not. What it enforces is that the question was ASKED -- and the moment
+the LIST GROWS is exactly when the forgetting happens, because a rule added to the platform is
+invisible to a layer that already compiles.
+
+**TWO DEFECTS CAME OUT OF BUILDING IT, and the second is the better argument for the seam:**
+
+**(1) `iotdata_node_build_missing()` COULD NOT FIND A HOLE.** Its guard read `if (!n->sched_build)`,
+and `iotdata_node_build_entry()` returns NULL whenever there is no table -- so a layer WITH a table
+never entered the loop and always scored 0 ("complete"), holes and all, while a node using the
+platform's own switch scored "every type missing". Both answers were the opposite of the truth, and
+the relay's `build_table_complete` test had asserted 0 against it since it was written. **The check
+built to catch a forgotten hook was itself unable to fail** -- this entry's own shape, inside the
+mechanism meant to prevent it. It now mirrors the dispatch, and a removed table entry fails the
+test (mutation-proved).
+
+**(2) THE GATEWAY HAD I.7(d) TOO.** That entry was filed against the relay. Answering the
+RECEIVE_WINDOW duty for the SECOND substituting layer meant reading `iotdata_gateway_node.h`'s
+receive builder -- same defect, same cause: a mains-powered Linux process reporting the window
+SETTING as a duty cycle it keeps. Fixed at the same time. **The seam paid for itself by making
+somebody enumerate, before it had ever failed a build**, which is an argument for writing the list
+even where the assert cannot reach.
+
+**AND THE ANSWERS DOCUMENT A REAL ASYMMETRY RATHER THAN HIDING IT.** The relay HONOURS
+`down_transmit`'s duplicate verdict; the gateway AIRS ANYWAY, so an operator re-asking a question is
+not silently dropped. Neither is wrong, nobody chose the pair, and that is I.8's open half -- now
+written where both implementations can see it.
 
 ## I.11 A diagnostics dump writes to the store it is reading — **RESOLVED 2026-12-07**
 
@@ -829,38 +901,60 @@ costs about one record written per two or three read -- 3106 written to read 805
 of the builds refused** -- where a paced one would cost a fraction of that. The walk terminates
 either way; it is a cost question, not a correctness one, and it is not this entry's.
 
-## I.12 Does a flash-backed store recover the pool a panic left behind?
+## I.12 Does a flash-backed store recover the pool a panic left behind? — **ANSWERED 2026-12-08: YES for a panic, NO for a brownout**
 
-**Status: OPEN, and the one with the most consequence** (doc/node.md finding 44, 2026-12-04;
-deliberately not answered blind).
+**And the question did NOT need the deliberate-panic firmware it was parked for.** It was filed
+2026-12-04 (doc/node.md finding 44) as "the one with the most consequence", with the note that
+settling it *"needs a way to panic deliberately, which is a test-only firmware addition and
+therefore a decision in itself"*. That was wrong, and the reason is worth more than the answer:
 
-The staged pool is `RTC_NOINIT_ATTR` and the module promises in its own words that level 1 is *"RAM
-only -- an RTC_NOINIT ring: survives deep sleep and a watchdog or panic reset"*, with
-`blackbox_init()` ADOPTING a pool whose guard-band canaries are intact. Reading the code, that
-adoption is backend-agnostic: `init` runs the flash recovery first and then adds the surviving
-pool's records to the count either way.
+> **THE EXISTING RECOVERY TEST SIMULATES THE WRONG EVENT.** It does `memset(pool, 0, ...)` before
+> re-init, which is a POWER CYCLE -- RAM gone, canaries garbage, init correctly starts fresh. **A
+> panic is the opposite case**: the pool is `RTC_NOINIT_ATTR`, the CPU resets, and RTC RAM survives
+> with its guard canaries intact and its unflushed records still in it. Nothing had ever exercised
+> that, on host or hardware. The distinction was testable with the partition mock all along; what
+> was missing was noticing that `memset` is a brownout, not a panic.
 
-**But the measurement disagreed.** On the relay -- `persist=esp-flash` -- the count after a restart
-came back as only the records that had been FLUSHED, which is what first suggested the flash backend
-re-derives its state from flash and drops what the pool holds. Finding 43 was fixed on that reading
-(a shutdown handler now flushes on every restart path) and the symptom went away, which means the
-original question is still open and is now harder to see.
+**THE ANSWER, both halves, asserted in `test/test_blackbox_flash.c`:**
 
-**Why it matters:** `BLACKBOX_FLUSH_BATCH_TIME` is 60s, so up to a minute of records live only in the
-pool. If the pool is not recovered then on the node whose store is meant to be the durable one **a
-panic or a brownout loses up to 60 seconds of records -- including the records describing the
-panic**, which is the entire purpose of the subject. The shutdown handler does not help: nothing runs
-on a panic, by design.
+    6 flushed + 4 staged, deinit WITHOUT clearing the pool, re-init   -> count=10, all 10 READABLE
+                                                                         and in order  (a PANIC)
+    4 more staged, deinit, memset the pool, re-init                   -> count=10, the 4 are gone
+                                                                         (a BROWNOUT)
 
-**What would settle it:** inducing a panic on a node with unflushed records and reading the count
-back. That needs a way to panic deliberately, which is a test-only firmware addition and therefore a
-decision in itself.
+**SO THE ENTRY'S OWN PREMISE WAS WRONG AND THE MODULE'S DOCUMENTATION WAS RIGHT.** This entry said
+*"a panic or a brownout loses up to 60 seconds of records -- including the records describing the
+panic, which is the entire purpose of the subject"*. The panic half is false: adoption is
+backend-agnostic (`blackbox_init` runs `blackbox__flash_recover` first and then adds
+`blackbox__pool_lines` to the count either way), and the flash `blackbox_pull` flushes staged records
+at the start of a walk, so adopted records are readable and not merely counted. The module's claim
+that level 1 *"survives deep sleep and a watchdog or panic reset"* holds.
 
-**The options, and the first two are not exclusive:** write through on the records that matter (a
-CRITICAL or BROWNOUT_PRE write-through, a handful of writes per lifetime rather than per record);
-have the flash backend explicitly ADOPT a valid pool at init and prove it does (the magic word
-already says whether the pool is trustworthy); or accept the window and correct the module's
-documentation, which currently promises the opposite.
+**WHAT THE ORIGINAL MEASUREMENT PROBABLY WAS.** "The count after a restart came back as only the
+records that had been FLUSHED" is exactly what a clean restart or a power cycle produces, and
+finding 43's fix (a shutdown handler that flushes on every ordinary restart path) then hid the
+distinction. A panic was never the event measured.
+
+**WHAT REMAINS, and it is much smaller than the entry claimed.** Two things, neither urgent:
+1. **The brownout window — BUILT 2026-12-08 (Matt chose write-through for CRITICAL records only).**
+   A record TYPE now declares `critical` beside its tag, and a critical insert is persisted at once
+   whatever the handle's flush policy says. **Per type and not per call**, because the code writing
+   a record about an event that may be taking the node down is in no position to remember a
+   different function -- the same reason the filter keys on tags rather than on callers.
+   **`LC` (lifecycle) and `PWE` (power event) are the two marked;** FRX/FTX are the highest-volume
+   types there are and stay batched, and all twelve declaration sites now state their choice
+   explicitly because adding the field makes `-Werror=missing-field-initializers` demand it.
+
+   **AND THE PROPERTY IS BETTER THAN "the critical record survives": `blackbox_flush` drains the
+   WHOLE staged pool, so a critical record CHECKPOINTS everything staged before it.** The first
+   test written here expected `count == 1` and the code returned 2 -- the code was right. That makes
+   a critical type the place for a record that MARKS an event rather than merely describes one:
+   everything the node had to say up to that moment becomes durable with it. Asserted both ways
+   (0 of 1 without, 2 of 2 with) and mutation-verified.
+2. **The host proves the LOGIC, not the silicon.** That `RTC_NOINIT` survives a panic on the
+   esp32-c3 is documented ESP-IDF behaviour and the module asserts it, but it has not been seen on
+   this hardware. A deliberate-panic firmware would settle it -- and that is now a small
+   confirmation of a proved mechanism rather than the only way to answer the question.
 
 ## I.13 A station in a diagnostic record is decimal while everything else in the project is hex — **RESOLVED 2026-12-07**
 
@@ -1121,8 +1215,8 @@ the instance always present is the escape if it ever is not.
 
 ## I.18 The cart window is a RECORDER action, and it is not the recorder
 
-**Status: OPEN, small** (found 2026-12-06 while regrouping the actions onto subsystems).
-`IOTDATA_NODE_ACTION_DIAG_CART_ENABLE` opens and closes a node's AVAILABILITY WINDOW -- the side Pi
+**Status: FIXED 2026-12-08, and the answer was none of the three candidates below.**
+`IOTDATA_NODE_ACTION_DIAG_CART_ENABLE` opened and closed a node's AVAILABILITY WINDOW -- the side Pi
 and modem a relay switches 5V to. It arrived as diagnostic instrumentation and so was numbered with
 the blackbox's verbs, and when every verb moved off the report types onto subsystems it travelled
 with them: it is now action 0x03 of **RECORDER** (0x42), whose other three verbs are the blackbox's
@@ -1132,11 +1226,42 @@ enable, clear and dump.
 the subject is a lie: you do not enable the cart window on the recorder, and the next person adding a
 recorder verb will number it 0x04 next to something that has nothing to do with recording.
 
-**The decision:** NODE (it is a node-level power concern, and NODE already owns reboot and the
-tables); a CART subsystem of its own (0x44, honest but spent on one verb); or a PROPRIETARY subject
-at 0x80+ (which is arguably where it belongs, the cart being one deployment's hardware rather than
-anything this protocol defines). The third is the tidiest reading of principle (a) and the one to
-prefer unless the window generalises.
+**The decision was:** NODE; a CART subsystem of its own (0x44); or a PROPRIETARY subject at 0x80+.
+Matt chose the proprietary route -- *"it needs to move from diag to just be cart"* -- and reading the
+resolver properly showed this protocol had **already specified** where an application verb goes, so
+no new subject number was spent at all.
+
+**IT IS AN APPLICATION CONTROL KEY, WHICH IS WHAT `_APP` HAS ALWAYS MEANT.** From
+`iotdata_node_control.h`: *"`_APP` IS THE APPLICATION'S, and it is the only thing in CONTROL now. Its
+key is the app's own and the platform never looks inside its value."* The control tool says the same
+from the other end: *"a key is 0..255 and is the APPLICATION's, not the platform's: what it means
+comes from the device."* So the cart is now **`RELAY_CONTROL_CART 0x01`**, the relay's second
+application key beside `measure` -- not a subject, not an action, and not in the library at all.
+
+**THE REAL DEFECT WAS THE NAME, NOT THE NUMBER.** `diag-cart-enable` and `diag-cart-disable` sat in
+the PLATFORM's command table, which is the protocol's vocabulary -- platform NAMES for a verb the
+platform does not implement. Renumbering would have left that intact. Both rows are gone, and
+**RECORDER's action 0x03 is free** for a recorder verb, which was this entry's stated complaint.
+
+**WHAT MOVED:** the action define is deleted from `iotdata_node.h` (0x03 freed); the two rows are
+out of the platform table; the relay declares the key, advertises it in `s_app_control_keys[]`,
+handles it in `relay_control_app` (the RECORDER arm went back to one line), and drops it from the
+subsystem action-pair advert; `relay_action_diag_cart` is `relay_action_cart`.
+
+**AND IT GAINED A CONSOLE VERB, which is the half Matt asked for:** `cart open|close` on the relay's
+own console, *through the same handler the air uses* -- it builds the one-byte value and calls
+`relay_control_app`, so a refusal reads identically either way and there is no second implementation
+of the window to drift. It prints the RESULT rather than assuming it, which matters for the one verb
+whose original sin was that a refusal could not be told from a missing feature. Registering an
+`_APP` name is what makes a word resolvable in the device's own binary -- *"It makes the WORD
+resolvable in this binary -- nothing more"* -- and that device is the only place it can be.
+
+**THE COST, SAID PLAINLY: over the air this is now `ctrl-send 0x01=01` rather than a named verb,**
+and the JS table's own comment named why that stings -- with `CART_INTERVAL_MIN=0` there is no
+periodic window, so this is the ONLY way the rail comes up and the one command a remote site depends
+on. That operational note moved into `ctrl-send`'s help, where the operator now looks. A named route
+over the air would require the name to live in the platform's table, which is exactly the thing that
+was wrong; the alternative is a gateway-side alias, which is a decision and not a fix.
 
 ## I.19 `NODE/RESET` is declared, advertised, and implemented nowhere — **BUILT 2026-12-07**
 
@@ -1778,17 +1903,21 @@ pass, here as a failure.** And the fact was already written down -- `down-retry-
 exists in memory precisely because this has cost time before. The probe now asks three DIFFERENT
 subjects (`vers`, `stat`, `cont`), which is three distinct frames and cannot dedupe.
 
-**AND THE DEAFNESS IS NOT THIS NODE'S AT ALL -- see I.32.** Measured properly (three DIFFERENT
-subjects, and an idle-bench control), the relay answers a request instantly when one reaches it; what
-fails is the GATEWAY's control plane, which reports `ctrl=0` for the whole length of a dump. So this
-entry's title is wrong about which node is deaf, and its receive half belongs to I.32.
+**AND THERE MAY BE NO DEAFNESS AT ALL -- see I.32, whose premise is WITHDRAWN.** Measured properly
+(discriminated frames, so no dedup layer can interfere, on a bench confirmed quiet first), the relay
+answers a request mid-dump and its own `rx` moves. The `ctrl=0` this entry once pointed at is the
+MESH control-frame counter, not an MQTT arrival count, and the gateway demonstrably does receive,
+parse, stage and air requests while a dump runs. What remains unmeasured is reachability under a
+SATURATED dump (23/min rather than the ~9/min of the one valid reading). **So this entry's receive
+half is not a defect anybody has demonstrated**, and its title was wrong twice over: wrong about
+which node was deaf, and wrong that one was.
 
 **THE YIELD STAYS, AND ITS JUSTIFICATION IS NOT THE DEAFNESS (Matt, 2026-12-08).** A diagnostics
 dump is the worst flooder this system has until CONTENT transfer arrives, and a shared medium needs
 a countermeasure against one node monopolising it whatever the symptom of the week is. That argument
-does not depend on any of the measurements above, which is what makes it the better one -- and it is
-the reason the burst/gap is worth having even though I.32 shows it does not restore reachability by
-itself. **CONTENT SHOULD REUSE THIS SEAM RATHER THAN INVENT ITS OWN:** `ready` plus a burst and a
+does not depend on any of the measurements above, which is what makes it the better one -- and the
+day's events turned that from a nicety into the point: every measurement-based justification offered
+for this fix was later withdrawn, and the flood-control argument is the only one still standing. **CONTENT SHOULD REUSE THIS SEAM RATHER THAN INVENT ITS OWN:** `ready` plus a burst and a
 gap is exactly the shape a multi-frame transfer needs, and content's frames will be larger and more
 numerous than a dump's.
 
@@ -2038,35 +2167,51 @@ available immediately and would make the suite's own assertions mean what they s
 that one verb reports one of them and the suite cannot tell. Nothing on the air is affected: STATUS
 already takes the platform's number.
 
-## I.32 A diagnostics dump starves the GATEWAY's control plane, so nothing can be asked of any node while one runs
+## I.32 "A diagnostics dump starves the GATEWAY's control plane" -- PREMISE WITHDRAWN 2026-12-08, it was the measurement
 
-**MEASURED 2026-12-08, and it is a different node and a different mechanism from I.30, which is why
-it is its own entry.** I.30 says "a node mid-dump is deaf" and means the relay. The relay is not the
-problem:
+**THE ORIGINAL CLAIM WAS: `ctrl=0` for six straight minutes during a dump, no node reachable while
+any node dumps, a fleet-wide control-plane outage. Every part of that is now disproved, by better
+measurements taken the same day. The entry is kept rather than deleted because what went wrong with
+it is more useful than what it claimed.**
 
-    idle bench, one ask:        -> iotdata/manage/req {"cmd":"vers","target":3867}
-                                <- iotdata/manage/from/F1B {"tlv":"version", ...}   INSTANT, full reply
-    during a dump, 3 asks:      0 of 3 answered, and the relay's own rx DID NOT MOVE (1 -> 1)
-    the gateway's stat lines:   ctrl=0, ctrl=0, ctrl=0, ctrl=0, ctrl=0, ctrl=0   (six consecutive minutes)
-                                okay=23/min, acks=23/min, drop=0, buffers 1/160, mqtt{up, disconnects=0}
+**FIRST, `ctrl=0` WAS THE WRONG COUNTER.** The `ctrl=` inside the stat line's `mesh{...}` group is
+`mesh_stat_total(mesh, false)` -- mesh CONTROL FRAMES ON THE AIR. It has nothing to do with operator
+requests arriving off MQTT. Reading it as an arrival count is what the whole entry rested on.
 
-**`ctrl=0` IS THE WHOLE FINDING.** The gateway did not *fail* to deliver the requests -- it never
-staged them. In an earlier run on an otherwise idle bench the same probe produced
-`ctrl: vers target=F1B ... (staged 1)` followed by `node: down -> F1B`, so the path works. Under a
-dump the gateway is receiving ~23 frames/min, ACKing every one, and republishing each to MQTT, and
-its control-request servicing gets no turn. **The relay never goes deaf; it never gets asked.**
+**THE REAL INSTRUMENT DID NOT EXIST, AND NOW DOES.** `ctrl_state_t` has counted `stat_req_rx` and
+`stat_req_bad` since it was written -- bumped on the FIRST line of the MQTT callback, before any
+parsing -- and nothing could read either but a unit test. So "did the operator's request reach this
+process at all?" had no answer from outside it. The gateway's stat line now carries
+`ctrl{req=N, bad=M}` beside `mqtt{up}` (totals pushed down from ctrl, since the include order makes
+ctrl the upper layer; `stat_set_ctrl_counts`). Validated against a known input first: three asks on
+a quiet bench gave `req=2` then `req=1`, summing to exactly three, then `0`.
 
-**SO THE CONSEQUENCE IS WIDER THAN I.30's.** It is not "this node is unreachable while it is
-dumping"; it is **"no node is reachable while ANY node is dumping"**, because the one gateway is the
-only door to the fleet. A dump is therefore a fleet-wide control-plane outage for its duration, and
-on a 9842-record store that is minutes.
+**AND WITH IT, THE ANSWER IS THE OPPOSITE OF THE CLAIM. During a dump, requests arrive, parse,
+stage, and go on the air:**
 
-**NOT CAUSED BY AIR SATURATION ALONE, on the evidence.** `drop=0` and `buffers{1/160}` throughout --
-the gateway is not losing frames or running out of buffers, it is simply not getting to the control
-path. That points at its own loop/servicing order rather than at the radio, and it means I.30's
-yield (burst of 4, then 1s) does not fix it: the relay pausing does not give the gateway a turn it
-is not taking. **Worth confirming before designing anything: whether the MQTT subscribe callback is
-being serviced at all during a dump, or whether it is serviced and the ctrl staging is what starves.**
+    during a dump, 3 asks:   ctrl{req=1} ctrl{req=2} ctrl{req=1} ctrl{req=0}   = 4 arrivals,
+                             which is the dump request plus all three asks. bad=0 throughout.
+    the gateway's own log:   ctrl: vers target=F1B ... (staged 1)   -> node: down -> F1B
+                             ctrl: stat target=F1B ... (staged 1)   -> node: down -> F1B
+                             ctrl: cont target=F1B ... (staged 1)   -> node: down -> F1B
+    a discriminated ask
+    mid-dump:                ANSWERED, and the relay's own rx moved by 1
+
+**SO WHY DID THE ASKS LOOK UNANSWERED?** Dedup, twice over, and both times mine. The first probe
+sent three IDENTICAL `vers` asks, which are one request (I.8). The second sent three DIFFERENT
+subjects -- but the same three the idle BASELINE had sent four minutes earlier, and a relay-held
+frame is deduped for a DAY, so all three went out marked `duplicate`. The gateway logs the word. The
+fix is `--again`, which mints a discriminator so the frame is new by construction at every layer:
+I.8's own RESOLVED half documents that a judged-duplicate down frame is **sent anyway**, so dedup at
+the gateway was never the reason for silence either.
+
+**WHAT IS ACTUALLY STILL UNMEASURED, and all this entry is now good for.** The one valid mid-dump
+ask was answered while the dump was running at **~9 packets/min**, during its ramp -- not at the
+**23/min** saturation seen for half an hour on a 15000-record store. So *"a node is reachable during
+a dump"* is established for partial load and **not** for a saturated one. That is a narrow, cheap
+measurement now that `ctrl{req}` exists: dump a large store, wait for 23/min, then one discriminated
+ask. Until someone does it, nothing here supports a design change, and the servicing-order theory
+has no evidence behind it at all.
 
 **WHAT MADE IT FINDABLE, and it is the second time today.** The first two attempts at this
 measurement were invalid: three IDENTICAL `vers` asks, which dedupe to one request (I.8), so
