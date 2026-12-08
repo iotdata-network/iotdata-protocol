@@ -64,8 +64,8 @@
 | I.27 | the cart's CONFIG block reaches nothing | **CLOSED 2026-12-08.** Matt chose per-row notify -- and the mechanism was already complete: the table names a notify per row and `config_apply()` calls it for every row NAMED AND MOVED. The relay already overrode mesh's and content's; the cart's was a third instance of that pattern, plus `cart_reconfigure()` and ONE builder shared by init and notify. ddup's four rows want the same two lines |
 | I.28 | the platform node layer's counters have no reader | **resolved** 2026-12-07 -- an accessor + a `node stat`; EIGHT counters, not the seven this entry listed. Its title and its "same spelling as the relay" claim are both WRONG, corrected in place 2026-12-08: see I.31 |
 | I.29 | an absent numeric column reaches a JSON reader as `0` | **resolved** 2026-12-08 -- `null`, Matt's call; one line in csv2json.js, 6 assertions, mutation-verified both ways (absence is null AND a real zero stays 0) |
-| I.30 | a node mid-dump is DEAF -- the pump never pauses for the queue, so a clear cannot reach it; plus nothing caps the store by records | **CLOSED 2026-12-08.** Waste gone + store capped (earlier); the PACING NUMBER settled as a conservative default on Matt's call: yield raised 1s -> **3s** every 4 chunks, because the lever is the LISTENING FRACTION `f = yield/(burst+yield)` and not whether a gap outlasts the gateway's 6-9s jitter -- 1s was a coin flip (~56%), 3s is ~79%. `air_timeout_s` is a TEST budget, not a ceiling on a dump. Both knobs `#ifndef`-overridable |
-| I.32 | "a diagnostics dump starves the GATEWAY's control plane" -- **PREMISE WITHDRAWN**: `ctrl=0` was the wrong counter (mesh frames on the air, not MQTT arrivals); requests do arrive, parse, stage and air during a dump | withdrawn 2026-12-08, same day it was filed. The real counter `ctrl{req=}` now exists. Open remnant: reachability under a SATURATED dump (23/min) is unmeasured |
+| I.30 | a node mid-dump is DEAF -- the pump never pauses for the queue, so a clear cannot reach it; plus nothing caps the store by records | **CLOSED 2026-12-08.** Waste gone + store capped (earlier); the PACING NUMBER settled as a conservative default on Matt's call: yield raised 1s -> **3s** every 4 chunks, because the lever is the LISTENING FRACTION `f = yield/(burst+yield)` and not whether a gap outlasts the gateway's 6-9s jitter -- 1s was a coin flip (~56%), 3s is ~79%. `air_timeout_s` is a TEST budget, not a ceiling on a dump. Both knobs `#ifndef`-overridable -- **and the DEAFNESS IS CONFIRMED under saturation 2026-12-08: the 3s yield pauses the BUILDER, not the radio; the over-air clear cannot reach a dumping node (console `boot` was the only door). Choice open: a yield that drains the tx queue, or accept local-door-only** |
+| I.32 | "a diagnostics dump starves the GATEWAY's control plane" -- **PREMISE WITHDRAWN**: `ctrl=0` was the wrong counter (mesh frames on the air, not MQTT arrivals); requests do arrive, parse, stage and air during a dump | withdrawn 2026-12-08, same day it was filed. The real counter `ctrl{req=}` now exists. Open remnant: reachability under a SATURATED dump (23/min) is unmeasured | **MEASURED 2026-12-08 (evening): under SATURATION (23.4/min) a node is DEAF -- 15 discriminated asks, all 15 staged AND aired by the gateway, 0 answered, `rx` unmoved on a validated counter. Not servicing order: they never arrive. I.30's title is confirmed, not withdrawn. Plus: the dump self-feeds ~6 records/frame with filter=off** |
 | I.31 | the relay reimplements the node layer, so the PLATFORM's counter set is structurally ZERO there -- and I.28 pointed the relay's STATUS `refused` at it, publishing 0 for every refusal | **defect fixed** 2026-12-08 (STATUS reads the relay's own counter; `node stat` field order aligned). **The missing test now EXISTS and bites**: `node.status/the_refusal_count_moves` proved refused 1->2 then 2->3 on the relay. It needed a DISCRIMINATOR to do so -- sent as a bare `_control` it passed once a day and then failed accusing this entry of being unfixed (friction P.15) |
 
 ---
@@ -2040,14 +2040,36 @@ pass, here as a failure.** And the fact was already written down -- `down-retry-
 exists in memory precisely because this has cost time before. The probe now asks three DIFFERENT
 subjects (`vers`, `stat`, `cont`), which is three distinct frames and cannot dedupe.
 
-**AND THERE MAY BE NO DEAFNESS AT ALL -- see I.32, whose premise is WITHDRAWN.** Measured properly
-(discriminated frames, so no dedup layer can interfere, on a bench confirmed quiet first), the relay
-answers a request mid-dump and its own `rx` moves. The `ctrl=0` this entry once pointed at is the
-MESH control-frame counter, not an MQTT arrival count, and the gateway demonstrably does receive,
-parse, stage and air requests while a dump runs. What remains unmeasured is reachability under a
-SATURATED dump (23/min rather than the ~9/min of the one valid reading). **So this entry's receive
-half is not a defect anybody has demonstrated**, and its title was wrong twice over: wrong about
-which node was deaf, and wrong that one was.
+**AT PARTIAL LOAD THERE IS NO DEAFNESS.** Measured properly (discriminated frames, so no dedup
+layer can interfere, on a bench confirmed quiet first), the relay answers a request mid-dump and its
+own `rx` moves. The `ctrl=0` this entry once pointed at is the MESH control-frame counter, not an
+MQTT arrival count, and the gateway demonstrably does receive, parse, stage and air requests while a
+dump runs. For an afternoon this read as "there may be no deafness at all" and this entry's title
+looked wrong twice over -- wrong about which node was deaf, and wrong that one was.
+
+**UNDER SATURATION IT IS REAL, AND THIS ENTRY'S TITLE WAS RIGHT ALL ALONG (measured 2026-12-08,
+evening -- the full figures are in I.32).** At 23.4/min sustained, FIFTEEN discriminated asks were
+staged and aired by the gateway -- its own log counts 15 `staged` and 15 `node: down -> F1B` -- and
+not one was answered. The relay's `rx` did not move across any of them, on a counter validated
+against a known input afterwards (a reboot zeroed it; one answered ask at idle moved it 0 -> 1). So
+the node is DEAF rather than deprioritising: the frames reach the air and never reach its layer.
+
+**AND THE SECOND HALF OF THE TITLE IS CONFIRMED TOO.** `ACTION_DIAG_BBOX_CLEAR` travels over the
+air, and the air is what a saturated dump closes, so the verb that would end the backlog is exactly
+the verb that cannot arrive. Ending the measurement took `boot` at the relay's own console.
+
+**WHAT THAT SAYS ABOUT THIS ENTRY'S OWN FIX.** The 1s -> 3s yield is a real improvement and it is
+not sufficient: the yield's comment says it leaves "the scheduler alone", and that is what it hands
+back. The builder pauses; the radio keeps draining a queue that refuses three quarters of what the
+builder offers it. A gap in BUILDING is not a gap on the AIR. Two ways forward, and the choice is
+Matt's: a yield that waits for the tx queue to empty (so the gap is real), or an accepted rule that
+a dumping node is reachable only through a local door -- in which case the clear should stop
+pretending it can be sent over the air to a node that is dumping.
+
+**THE LESSON ABOUT THE MEASUREMENT, which is the same one twice.** The partial-load reading was ONE
+trial at ~9/min, and a single trial was read as a property -- the same mistake as the `rx=1`
+constant above, in the other direction. Fifteen trials at saturation is what settled it, and the
+first five alone (also 0) were NOT enough: at ~70% radio-busy, five misses is a 17% coincidence.
 
 **THE YIELD STAYS, AND ITS JUSTIFICATION IS NOT THE DEAFNESS (Matt, 2026-12-08).** A diagnostics
 dump is the worst flooder this system has until CONTENT transfer arrives, and a shared medium needs
@@ -2342,7 +2364,47 @@ fix is `--again`, which mints a discriminator so the frame is new by constructio
 I.8's own RESOLVED half documents that a judged-duplicate down frame is **sent anyway**, so dedup at
 the gateway was never the reason for silence either.
 
-**WHAT IS ACTUALLY STILL UNMEASURED, and all this entry is now good for.** The one valid mid-dump
+**MEASURED 2026-12-08 (evening), AND THE ANSWER IS THAT A SATURATED NODE IS DEAF -- WHICH IS
+NEITHER WHAT THIS ENTRY CLAIMED NOR WHAT IT THEORISED.**
+
+    idle control, first:        1 discriminated `vers` -> ANSWERED, rx 0 -> 1, requests 0 -> 1
+    saturation:                 23.4/min sustained for ~25 min (gaps cluster at 1s within a burst
+                                and 4s between -- I.30's burst-of-4 plus its 3s yield, visible)
+    during it, 15 asks:         5 then 10, every one discriminated (`--again`)
+    the gateway's own log:      15 staged, 15 `node: down -> F1B`. EVERY ONE WENT ON THE AIR.
+    replies:                    ZERO
+    the relay's own counter:    rx 3 -> 3 across all fifteen, while reports went 634 -> 1086
+
+**SO THE FRAMES REACH THE AIR AND NOT THE NODE'S LAYER, and the servicing-order theory is refuted
+rather than supported.** Servicing order says the node RECEIVES and deprioritises; `rx` says it
+never received. That counter is not taken on trust -- it is the shape that produced this entry's
+original error, and the relay reimplements the node layer (I.31), so it was validated against a
+known input after a reboot zeroed it: one answered ask at idle moved it 0 -> 1. 15 misses at even
+70% radio-busy is 0.5%; this is systematic, not collision loss.
+
+**WHAT I.30 BOUGHT, EXACTLY.** Its yield's own comment says it leaves "the scheduler alone", and
+that is what it hands back: the BUILDER pauses, the radio does not. The same file records that a
+saturated queue refuses three quarters of a long dump's frames (1140 of 1502) -- so a gap in
+building, with chunks still queued, is not a gap on the air. **Pacing the builder does not make the
+node listen.** Whether the fix is a yield that drains the queue to empty, or an accepted rule that a
+dumping node is reachable only through a local door, is a design decision and Matt's to make.
+
+**AND THE COMMAND THAT WOULD STOP IT CANNOT GET IN.** `ACTION_DIAG_BBOX_CLEAR` travels over the
+air, and the air is what the dump closes -- so the one verb that ends the condition is the one the
+condition blocks. Ending this measurement took `boot` at the relay's console. A saturated dump is
+therefore UNINTERRUPTIBLE except locally, which is an operational fact worth knowing before a
+remote site runs one.
+
+**A SECOND FINDING, UNLOOKED FOR: THE DUMP FEEDS THE STORE IT IS WALKING, HARDER THAN ITS TEST
+IMPLIES.** With `filter=off` the recorder logs its own radio traffic, so during the walk
+`inserted` reached **3464** -- about SIX records written per frame transmitted, against roughly
+eleven consumed. `count` sat at its bound (3972..4006 against bound=4000rec) evicting as it went,
+and the walk ran ~25 minutes, well past the 16 that 4000 records at 23/min implies.
+`node.diagnostics/a_dump_does_not_outrun_itself` asserts a dump "reads faster than it writes" and
+it does -- but the margin is ~2:1, not the comfortable ratio that wording suggests, and it is 11:1
+only when something is filtered. Worth a look before CONTENT transfer adds traffic of its own.
+
+**WHAT WAS STILL UNMEASURED BEFORE THAT, and what this entry was good for.** The one valid mid-dump
 ask was answered while the dump was running at **~9 packets/min**, during its ramp -- not at the
 **23/min** saturation seen for half an hour on a 15000-record store. So *"a node is reachable during
 a dump"* is established for partial load and **not** for a saturated one. That is a narrow, cheap
