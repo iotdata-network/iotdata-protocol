@@ -42,7 +42,7 @@
 | I.5 | a TLV's admissible length vs what a packet can carry | answered; **the error WORDING is fixed too, 2026-12-08** -- one code, two shortfalls, now worded for both |
 | I.6 | the protocol/application line in CONTROL's number space | open -- but its **one instance is gone** 2026-12-08 (I.18: the cart is an `_APP` key, so the sub-question dissolved at its premise). What is unbuilt is a CHECK that refuses a system number to an application |
 | I.7 | a node states a receive window it does not keep | open |
-| I.8 | a retry needed a DISCRIMINATOR | **half resolved** 2026-12-07; the gateway still ignores its own verdict |
+| I.8 | a retry needed a DISCRIMINATOR | **FULLY CLOSED 2026-12-08.** First half resolved 2026-12-07 (`--again` mints one). The second half was a MIS-READING: the gateway has nothing to dedup downward because MQTT input is unique by construction, and the relay honours the verdict because it is a flooding mesh node. A role difference, not an asymmetry -- `down_transmit`'s name/comment and two duty answers corrected instead |
 | I.9 | no node has ever stated which TLV types it accepts, and the gate that reads it is dead | **BUILT 2026-12-08**: `iotdata_node_receive_types()`, DERIVED from `iotdata_node_on_frame()`'s arm list, with an agreement test that drives every type through the real dispatch. The answer to "who sets the mask" was NO ONE -- it is a fact about the build, not a policy |
 | I.10 | a platform rule is not in force on the relay until written twice | **BUILT 2026-12-08**: `IOTDATA_NODE_LAYER_DUTIES` + `_DECLARE(n)`, a static assert on the count of duties a substituting layer has answered. Found two defects on the way -- `build_missing()` could not detect a hole, and the GATEWAY had I.7(d) as well |
 | I.11 | a diagnostics dump writes to the store it is reading | **resolved** 2026-12-07 -- a snapshot bounds the walk, AND a finished walk releases the slot; the first alone was not enough |
@@ -61,10 +61,10 @@
 | I.24 | REQUEST wants SETTINGS' class/form shape | agreed, sequenced after I.17 |
 | I.25 | the CONFIG `written` scope | **defect fixed** 2026-12-07; what the scope should BE is open |
 | I.26 | a CONTROL command carries no reply, so REFUSED is unobservable | **BOTH cheap halves done** 2026-12-07 (console line, then the STATUS field); the REPLY is open |
-| I.27 | the cart's CONFIG block reaches nothing | **(2) and (3) resolved** 2026-12-07; the notify gap is open and wider than cart |
+| I.27 | the cart's CONFIG block reaches nothing | **CLOSED 2026-12-08.** Matt chose per-row notify -- and the mechanism was already complete: the table names a notify per row and `config_apply()` calls it for every row NAMED AND MOVED. The relay already overrode mesh's and content's; the cart's was a third instance of that pattern, plus `cart_reconfigure()` and ONE builder shared by init and notify. ddup's four rows want the same two lines |
 | I.28 | the platform node layer's counters have no reader | **resolved** 2026-12-07 -- an accessor + a `node stat`; EIGHT counters, not the seven this entry listed. Its title and its "same spelling as the relay" claim are both WRONG, corrected in place 2026-12-08: see I.31 |
 | I.29 | an absent numeric column reaches a JSON reader as `0` | **resolved** 2026-12-08 -- `null`, Matt's call; one line in csv2json.js, 6 assertions, mutation-verified both ways (absence is null AND a real zero stays 0) |
-| I.30 | a node mid-dump is DEAF -- the pump never pauses for the queue, so a clear cannot reach it; plus nothing caps the store by records | **HALF FIXED** 2026-12-08: the WASTE is gone (76% refused -> 0%, measured), the DEAFNESS is not (0 of 3 asks answered, relay heard 1). Different mechanism -- a dump never yields the radio -- and the pacing interval is a decision for Matt. Store cap is NOT settable (compiled out for esp-flash) |
+| I.30 | a node mid-dump is DEAF -- the pump never pauses for the queue, so a clear cannot reach it; plus nothing caps the store by records | **CLOSED 2026-12-08.** Waste gone + store capped (earlier); the PACING NUMBER settled as a conservative default on Matt's call: yield raised 1s -> **3s** every 4 chunks, because the lever is the LISTENING FRACTION `f = yield/(burst+yield)` and not whether a gap outlasts the gateway's 6-9s jitter -- 1s was a coin flip (~56%), 3s is ~79%. `air_timeout_s` is a TEST budget, not a ceiling on a dump. Both knobs `#ifndef`-overridable |
 | I.32 | "a diagnostics dump starves the GATEWAY's control plane" -- **PREMISE WITHDRAWN**: `ctrl=0` was the wrong counter (mesh frames on the air, not MQTT arrivals); requests do arrive, parse, stage and air during a dump | withdrawn 2026-12-08, same day it was filed. The real counter `ctrl{req=}` now exists. Open remnant: reachability under a SATURATED dump (23/min) is unmeasured |
 | I.31 | the relay reimplements the node layer, so the PLATFORM's counter set is structurally ZERO there -- and I.28 pointed the relay's STATUS `refused` at it, publishing 0 for every refusal | **defect fixed** 2026-12-08 (STATUS reads the relay's own counter; `node stat` field order aligned). The missing test -- assert the published `refused` MOVES -- and (a)/I.10 are open |
 
@@ -657,10 +657,44 @@ table's whole design depends on it, and nothing that originates a command had ev
 > **What this does NOT do is change what a repeated click means today**, because the gateway still
 > does not honour its own verdict. See the paragraph below, which is the open half.
 
-### STILL OPEN: the gateway transmits a frame it has itself judged a duplicate
+### CLOSED 2026-12-08: THE GATEWAY IS RIGHT, AND THIS HALF WAS A MIS-READING OF THE ARCHITECTURE
 
-The second half of the original finding is untouched and is the part that is a DECISION rather than
-an edit. `node_send_down()` computes `iotdata_node_down_offer_topic()`'s verdict, logs it, and
+**Matt, asked to decide it:** *"i am not sure why we dedup down frames at all on the gateway? i
+think we were only dedup upwards?"* -- and that instinct is correct. There are TWO mechanisms here,
+they belong to two different roles, and this entry had collapsed them into one:
+
+| | UPWARD | DOWNWARD |
+|---|---|---|
+| **gateway** (an MQTT<->air bridge; does NOT need to be a mesh node) | `ddup`, on `{station, sequence}`, on a peering fast path before anything reaches MQTT -- for co-existing gateways hearing the same node from different physical locations | **NOTHING, and nothing is needed**: what arrives from MQTT is UNIQUE BY CONSTRUCTION |
+| **relay** (definitely mesh; the architecture is a flooding mesh) | a recently-seen `{origin_station, origin_sequence}` is never re-forwarded (`relay_mesh_forward.h`) -- the same frame by two paths IS the same frame | the **FRAME HASH**, and this is one of the reasons `IOTDATA_NODE_TLV_DISCRIMINATOR` exists |
+
+**SO THERE IS NO ASYMMETRY TO RESOLVE.** The relay honours the verdict because a flooding node that
+re-forwards what it has already seen is the flood; `IOTDATA_NODE_DOWN_DUP`'s own comment -- *"seen
+before: throw it, and stay quiet -- that silence bounds the flood"* -- is written from exactly that
+caller's point of view. The gateway calls `iotdata_node_down_offer_topic()` for a different purpose:
+to put the frame in the HOLD TABLE so a duty-cycled sensor can be served when its window opens.
+There, `DUP` means "I already hold this exact frame for this target", which is no reason to go
+silent and arguably a reason to transmit, because a held frame is one that has NOT been delivered.
+
+**WHAT IS ACTUALLY WRONG IS A NAME AND A COMMENT**, not a missing caller. `iotdata_node_down_transmit(ev)`
+and its *"Everything except DUP means put it on the air"* encode only the repeater's reading of a
+verdict that two callers consume differently -- which is what led this entry, and then the
+DOWN_VERDICT duty answers in `relay_node.h` and `iotdata_gateway_node.h` (I.10, written the same
+day), to record a role difference as a defect "nobody chose". Both duty answers are corrected.
+
+**A DELIBERATE NON-GOAL, RECORDED SO NOBODY "FIXES" IT.** Two different MQTT clients sending the
+same command WOULD be a genuine duplicate, and this gateway does not dedup that. *"it's an
+architectural change if there would be."*
+
+**AND ONE OBSERVATION FOR LATER:** `ddup` is architecturally independent of mesh -- a gateway need
+not be a mesh node -- but its ring is `iotdata_mesh_dedup_ring_t`, declared in `iotdata_mesh.h` and
+owned by `mesh_state`, which `ddup_begin()` borrows a pointer to. It works only because `mesh_begin()`
+is always called first. An ownership mismatch of the same kind as the cart sitting under RECORDER;
+it does not bite today.
+
+### WHAT THE OPEN HALF USED TO SAY
+
+The second half of the original finding was read as a DECISION rather than an edit. `node_send_down()` computes `iotdata_node_down_offer_topic()`'s verdict, logs it, and
 transmits regardless; `iotdata_node_down_transmit(ev)` exists for exactly this and still has no
 caller in the gateway. So an undiscriminated repeat still goes on the air, and whether it does
 anything depends on who is holding it -- the acted window at the far end for thirty seconds, a
