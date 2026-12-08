@@ -43,10 +43,10 @@
 | I.6 | the protocol/application line in CONTROL's number space | open -- but its **one instance is gone** 2026-12-08 (I.18: the cart is an `_APP` key, so the sub-question dissolved at its premise). What is unbuilt is a CHECK that refuses a system number to an application |
 | I.7 | a node states a receive window it does not keep | open |
 | I.8 | a retry needed a DISCRIMINATOR | **half resolved** 2026-12-07; the gateway still ignores its own verdict |
-| I.9 | no node states which TLV types it accepts | open |
+| I.9 | no node has ever stated which TLV types it accepts, and the gate that reads it is dead | **BUILT 2026-12-08**: `iotdata_node_receive_types()`, DERIVED from `iotdata_node_on_frame()`'s arm list, with an agreement test that drives every type through the real dispatch. The answer to "who sets the mask" was NO ONE -- it is a fact about the build, not a policy |
 | I.10 | a platform rule is not in force on the relay until written twice | **BUILT 2026-12-08**: `IOTDATA_NODE_LAYER_DUTIES` + `_DECLARE(n)`, a static assert on the count of duties a substituting layer has answered. Found two defects on the way -- `build_missing()` could not detect a hole, and the GATEWAY had I.7(d) as well |
 | I.11 | a diagnostics dump writes to the store it is reading | **resolved** 2026-12-07 -- a snapshot bounds the walk, AND a finished walk releases the slot; the first alone was not enough |
-| I.12 | does a flash-backed store recover the pool a panic left behind | **ANSWERED + the remnant BUILT 2026-12-08.** Panic: YES (RTC pool adopted). Brownout: NO, so a record TYPE now declares `critical` and is written through -- `LC` and `PWE` marked, and a critical insert checkpoints the whole staged pool. Did not need the panic firmware |
+| I.12 | does a flash-backed store recover the pool a panic left behind | **CLOSED 2026-12-08, ON SILICON.** Panic: YES -- `diag panic` on the relay, then `adopted=16rec/782b` against a pre-panic pool of 37% (753b). Brownout: NO, so a record TYPE now declares `critical` -- `LC` and `PWE` marked, and a critical insert checkpoints the whole staged pool. The confirmation needed a new INSTRUMENT (`adopted=`), not a new firmware |
 | I.13 | a station in a diagnostic record is decimal | **resolved** 2026-12-07 |
 | I.14 | `blackbox_filter_clear()` cleared the mode too | **resolved** 2026-12-07 |
 | I.15 | a station filter did not persist | **resolved** 2026-12-06 |
@@ -725,7 +725,8 @@ operator has.
 
 ## I.9 No node has ever stated which TLV types it accepts, and the gate that reads it is dead
 
-**Status: OPEN** (doc/node.md finding 31, 2026-12-03). `IOTDATA_NODE_RECEIVE_TYPES` is a u16 bitmask
+**Status: BUILT 2026-12-08.** Matt: *"i think we should build the producer for node receive types."*
+`IOTDATA_NODE_RECEIVE_TYPES` is a u16 bitmask
 in the RECEIVE advert -- *"bit N = I accept subject N"* -- and `iotdata_node_receive_build()` writes
 it only `if (types != 0)`. **Every producer in the tree passes 0**: `receive_append()` (the advert)
 and `build_receive()` (the report) both hard-code it. So `has_types` is false on every frame on the
@@ -738,10 +739,42 @@ harmless today, and that is exactly why it wants deciding rather than leaving: t
 OPEN, so nothing is lost, but the moment a node states a narrower mask that predicate becomes the
 thing that decides every delivery to it.
 
-**The decision:** does a node ever narrow its types -- and if so, who sets the mask and how does an
-operator see it -- or should the key be retired alongside DISCRIMINATOR's question (I.8)? The same
-shape in a third place: a mechanism that reads as implemented, found by asking who WRITES the key
-rather than whether the key encodes.
+**THE PRODUCER IS `iotdata_node_receive_types()`, AND IT IS DERIVED FROM THE DISPATCH.** Not a
+setting, not a declaration beside the dispatch -- it mirrors the TLV arm list in
+`iotdata_node_on_frame()`, which is the only authority on what this node accepts: a type with an arm
+is acted on, a type without one increments `stat_unknown`. REQUEST/CONTROL/CONFIG/SETTINGS
+unconditional exactly as their arms are, CONTENT conditional on `cfg->content` exactly as its arm
+is, DISCRIMINATOR set because its arm deliberately does NOT count unknown. Wired into both producers
+that passed 0: the advert (`iotdata_node_receive_append`) and the report (`iotdata_node_build_receive`).
+
+**WHY DERIVED AND NOT DECLARED:** a hand-kept mask is a second statement of the same fact, which is
+the shape that produced I.10 four times. So `test_node_runtime.c` drives a frame of EVERY system
+type through the real dispatch and asserts `stat_unknown` moves exactly when the bit is clear.
+Mutation-proved, and the failure names both sides: *"DISAGREE on settings (0x09): the mask says not
+accepted, the dispatch understood it"*. An arm added on one side only fails that test.
+
+**THE DANGEROUS BIT, FOUND WHILE BUILDING IT.** The gate is
+`accepts(rx, IOTDATA_NODE_DOWN_HELD_TYPE)` and that constant is **REQUEST**, because a held slot does
+not record what is inside its frame. So a mask omitting REQUEST would not narrow delivery to a node
+-- **it would stop all of it**. That is why those four bits are unconditional, and why the test
+asserts REQUEST's bit on the ENCODED value a holder reads rather than on the producer's return.
+
+**THE QUESTION THIS ENTRY ASKED -- "does a node ever narrow its types, and who sets the mask" -- is
+answered NO ONE SETS IT.** Narrowing by hand was the wrong frame: the useful mask is not a policy an
+operator writes but a FACT about the build, and the only bit that saves a holder real airtime is
+CONTENT's on a node with no store. An operator-writable mask would also be a way to lock yourself
+out of a node, for no gain.
+
+**TWO THINGS FELL OUT.** A unit check asserted the ABSENCE -- *"`recv types` is an EMPTY report...
+no node stores that mask (E2/U2)"* -- and failed, correctly; it now asserts the mask and its
+REQUEST/CONTENT bits. And `IOTDATA_NODE_RECEIVE_BUILD_MAX`'s own comment had warned the advert
+buffer *"cannot truncate TODAY only because that caller passes types=0"* -- today is that day, and
+the sizing it was given at the time covers it.
+
+**RECORDED, NOT FIXED: types 16..31 cannot be expressed.** The key is a u16 while
+`iotdata_node_receive_accepts()` range-checks against `IOTDATA_TLV_TYPE_SYSTEM_MAX` (0x1F), so a
+type above 15 reads as "not accepted" from any node that states a mask. Every system type today is
+<= 0x0A; the next one added past 15 inherits this.
 
 ## I.10 A platform rule is not in force on the relay until somebody writes it there a second time
 
@@ -901,7 +934,52 @@ costs about one record written per two or three read -- 3106 written to read 805
 of the builds refused** -- where a paced one would cost a fraction of that. The walk terminates
 either way; it is a cost question, not a correctness one, and it is not this entry's.
 
-## I.12 Does a flash-backed store recover the pool a panic left behind? — **ANSWERED 2026-12-08: YES for a panic, NO for a brownout**
+## I.12 Does a flash-backed store recover the pool a panic left behind? — **CLOSED 2026-12-08 ON SILICON: YES for a panic, NO for a brownout**
+
+**THE HARDWARE CONFIRMATION, AND WHAT IT TOOK.** `diag panic` -- a deliberate-crash console verb
+under the recorder, shown in the usage rather than hidden, because this is diagnostics control on a
+node whose console can already reset it. It does NOT flush on the way out: that is the entire point,
+since flushing would persist the records and prove nothing.
+
+**THE FIRST TWO TRIALS SETTLED NOTHING, AND THE REASON IS WORTH MORE THAN THE RESULT.** Panic, read
+`diag stat`, compare -- and every observable was confounded:
+
+  - `count` is RECOMPUTED at init (`blackbox__flash_recover` scans the partition) rather than
+    carried forward, so a delta across a reboot is not like-for-like. `3997 -> 4014 -> 3923` was
+    that recount plus a sector eviction, not evidence of anything.
+  - the fresh-pool branch counts NO corruption, so `corruptions=0` says nothing about adoption --
+    a cold boot and an adopted pool both read zero.
+  - `bytes` grew by 878 against 875 staged, which looks decisive and is not: the new boot's own
+    records flush into the same number.
+
+An adopted pool of 875 bytes and a reset pool refilled by the new boot's records both land at ~41%.
+**Two panics produced numbers consistent with BOTH answers.**
+
+**SO THE FIX WAS THE INSTRUMENT, NOT MORE DATA** (P.11, again): the only moment the answer exists is
+inside blackbox's adopt branch, and nothing was recording it. `blackbox_status_t` now carries
+`adopted` / `adopted_bytes`, set where the canaries are checked, printed in the storage group and
+ONLY when non-zero -- a cold boot adopts nothing, and `adopted=0` on every line would bury the one
+reading that matters among identical zeros.
+
+**VALIDATED AGAINST BOTH KNOWN INPUTS BEFORE IT WENT NEAR THE HARDWARE**, which is what makes the
+field a measurement rather than a decoration: the host panic case asserts `adopted == 4` (the staged
+window exactly -- not the 10 total, because the six already in flash were never in the pool to be
+taken up) and the brownout case asserts `adopted == 0`. A field that is non-zero after a panic
+proves nothing unless it reads zero when the pool really was lost.
+
+**THEN ONE READ CLOSED IT.** Pre-panic pool 37% of 2036 bytes = 753b staged; after the crash and
+reboot: **`adopted=16rec/782b`**. The staged window came back almost byte-for-byte (the extra ~29b
+is the records the relay recorded between the stat read and the crash). A second trial at 1% staged
+returned `adopted=2rec/56b` -- small because little was staged, which is the instrument tracking the
+condition rather than a constant.
+
+**AND AN INCIDENTAL FINDING: the RTC pool survives a firmware FLASH too.** The baseline read right
+after a deploy showed `adopted=9rec/556b`, so a flash-induced reset preserves the pool exactly as a
+panic does. Worth knowing when reading a node's store after an update -- records from before the
+flash are in there.
+
+**THE FIELD OUTLIVES THE QUESTION.** Any node that comes back from a crash now states whether its
+staged records came with it, in one read, forever.
 
 **And the question did NOT need the deliberate-panic firmware it was parked for.** It was filed
 2026-12-04 (doc/node.md finding 44) as "the one with the most consequence", with the note that
