@@ -66,6 +66,7 @@
 | I.29 | an absent numeric column reaches a JSON reader as `0` | **resolved** 2026-12-08 -- `null`, Matt's call; one line in csv2json.js, 6 assertions, mutation-verified both ways (absence is null AND a real zero stays 0) |
 | I.30 | a node mid-dump is deaf, and the clear that would end the backlog cannot reach it | **FIXED AND PROVEN 2026-12-08**: three conservative knobs (queue depth 3, fill 75%, 10 frames/60s). Measured 0 of 15 replies before -> 11 of 11 frames received and 9 of 10 replies after, dump 23.4 -> 9/min. Mutation-proved, relay suite 853 |
 | I.32 | "a diagnostics dump starves the GATEWAY's control plane" -- **PREMISE WITHDRAWN**: `ctrl=0` was the wrong counter (mesh frames on the air, not MQTT arrivals); requests do arrive, parse, stage and air during a dump | withdrawn 2026-12-08, same day it was filed. The real counter `ctrl{req=}` now exists. Open remnant: reachability under a SATURATED dump (23/min) is unmeasured | **MEASURED 2026-12-08 (evening): under SATURATION (23.4/min) a node is DEAF -- 15 discriminated asks, all 15 staged AND aired by the gateway, 0 answered, `rx` unmoved on a validated counter. Not servicing order: they never arrive. I.30's title is confirmed, not withdrawn. Plus: the dump self-feeds ~6 records/frame with filter=off** |
+| I.33 | the first full 103-item run: 4 failures, 0 of them firmware | **ALL SIX FIXED AND VERIFIED 2026-12-09**. Every failure was a test asserting what the system never promised (incl. one demanding a SENDER a down frame deliberately does not carry, and one where setup chose a sensor by reading it then the next item re-asked and called it dead). One red suite was my own guard sweep's. Discriminator-by-default still OPEN for Matt |
 | I.31 | the relay reimplements the node layer, so the PLATFORM's counter set is structurally ZERO there -- and I.28 pointed the relay's STATUS `refused` at it, publishing 0 for every refusal | **defect fixed** 2026-12-08 (STATUS reads the relay's own counter; `node stat` field order aligned). **The missing test now EXISTS and bites**: `node.status/the_refusal_count_moves` proved refused 1->2 then 2->3 on the relay. It needed a DISCRIMINATOR to do so -- sent as a bare `_control` it passed once a day and then failed accusing this entry of being unfixed (friction P.15) |
 
 ---
@@ -2492,3 +2493,94 @@ measurement were invalid: three IDENTICAL `vers` asks, which dedupe to one reque
 and then the control measurement I should have taken first, *does the probe work with nothing
 running*, which took one command and would have caught it immediately. **A probe with no idle
 baseline is not an instrument.**
+
+## I.33 -- the first full run after a day of fixes: 4 failures, 0 of them firmware -- **ALL SIX FIXED AND VERIFIED 2026-12-09**
+
+> **WHAT THE RUN ACTUALLY PROVED.** 103 items, 30 suites, 5 suites red. Not one defect was in the
+> firmware. Every single failure was a TEST ASSERTING SOMETHING THE SYSTEM NEVER PROMISED, and the
+> six fixes are all on the test side:
+>
+>     A  _control_read's retry   "somebody answered" taken for "MY node answered"
+>     B  sensor silencing        no reply taken for a node silenced
+>     C  FRX diagnosis           an empty console report taken for an empty store
+>     D  FRX station            a down frame asked to name its SENDER
+>     E  config written scope    a write of the value already there taken for a write that MOVED a row
+>     F  sensor config read      a duty-cycled node expected to answer the first ask
+>
+> **AND ONE OF THE FIVE RED SUITES WAS MINE**, made that same afternoon: a `have_nodes` guard
+> inserted at the top of an item whose `sensors` variable is assigned 35 lines down. `set -u` killed
+> it and it recorded ZERO checks -- in a sweep whose whole purpose was to stop items passing while
+> asking nothing. Six real assertions went unrun for a day. See friction P.18; the lint now knows
+> the three guard idioms instead of one.
+>
+> **D IS THE DEEPEST AND IT COULD NEVER HAVE PASSED.** The item asserted "TWO INDEPENDENT accounts
+> agree on who sent it" and demanded the gateway's station in the FRX record. NOTES_DIRECTIONALITY
+> is explicit: the header is `variant(4) | station(12) | sequence(16)`, there is deliberately **no
+> addressing pair**, and downstream `station` is the **target**, never the sender. The test described
+> a frame format this project chose not to have. It now asserts what the header does carry -- the
+> DUT's own station, which only a down frame addressed to it can produce -- and passes: `names
+> 0xF1B ... the target, never the sender`.
+>
+> **F IS THE CRUELLEST.** The suite's setup reads each sensor and drives THE FIRST ONE THAT ANSWERS;
+> sensor2 answered, was chosen, and the very next item asked the identical question and got nothing,
+> so the suite reported that a sensor which had just answered "did not answer". Measured by hand on
+> station 0x153: ask 1 undiscriminated answered, ask 2 byte-identical got NOTHING, ask 3 with
+> `--again` answered. The read is patient now (up to nine attempts, discriminated after the first).
+>
+> **THE FIRMWARE WAS RIGHT EVERY TIME, and two of these nearly became bug reports against it.** The
+> written scope "was broken" until the bench showed it answering correctly for a write that moved a
+> row. The sensor "was silenced by a write of 0" while it was on the air at `age=0s`, and with a
+> patient read the item now passes on its STRONGEST branch -- `the row refused 0 and still holds what
+> it had` -- which is the safety property the range exists to provide, asserted directly.
+>
+> **VERIFIED:** node.version_offered, node.config, node.diagnostics, node.sensor and
+> content.manifest_command_over_air all re-run green after the fixes.
+>
+> **STILL OPEN, AND IT IS A DESIGN CALL FOR MATT** (held deliberately rather than taken at 1am): make
+> the discriminator a DEFAULT in `node_asks` and the control helpers, so an item opts OUT of being
+> deduplicated. It would have prevented A, E and F's shared mechanism in one edit instead of three.
+> Only 9 files call those helpers, but `node.discriminator` and `node.sensor` depend on dedup
+> STAYING ON -- their claim IS deduplication -- so inverting it needs a full suite run to validate.
+
+## I.33 (as first recorded) -- three suite items assume a down frame they send is UNIQUE
+
+**FOUND BY THE FIRST FULL RUN AFTER A DAY OF FIXES (2026-12-08/09): 103 items, 4 failures, 0 of
+them firmware.** Three of the four are one mechanism, and it is the mechanism I.31 and the
+`--again` discriminator exist for -- reached from the other side. A node IGNORES a down frame
+identical to one it acted on inside its window (30s at the target; a relay holding one for a sleepy
+node remembers for a DAY). An item that sends an undiscriminated frame therefore passes alone and
+fails in sequence, which is the worst shape a test can have: it blames the firmware, it blames a
+different subsystem each time, and re-running the item ALONE makes it green.
+
+    node.version_offered/on_change_never_fires        `node: down -> F1B (9 bytes, duplicate, request)`
+    node.config/config_written_scope_shows_what_moved `(11 bytes, duplicate, config)` -> `"rows":[]`
+
+THE SECOND ONE IS THE INSTRUCTIVE FAILURE. The write never acted, so the written scope correctly
+reported nothing, so the item declared the written scope broken. A test that cannot tell "my frame
+did not act" from "the answer is wrong" will always accuse the code.
+
+**THE FIX IS A DEFAULT, NOT A SWEEP.** Hunting instances found three today and will find more:
+every item that sends a frame is a candidate, forever. `node_asks` and the control helpers should
+carry a discriminator BY DEFAULT, so an item has to opt OUT to be deduplicated, and the few items
+whose claim IS deduplication (all of `node.discriminator`) say so explicitly. That inverts the
+default from "silently flaky unless the author remembered" to "correct unless the author asked for
+the other thing".
+
+**THE FOURTH FAILURE IS A FALSE ALARM AND IT IS WORSE THAN A BUG.**
+`node.sensor/the_policy_cannot_be_silenced` writes SEND_MASK=0 to a sleepy sensor, gets no answer,
+and reports *"the sensor stopped answering after a write of 0 -- which is the failure this range
+exists to prevent"*. The sensor was on the air throughout (`57D ... age=0s`), the row's range is
+declared `min 1` and so cannot accept 0, and `refused=0` says nothing was refused because nothing
+arrived -- a sleepy node gets ONE blind attempt. The item cannot distinguish three outcomes and
+names the most alarming one. An item that reports a field-safety failure must prove it saw one:
+check the node is transmitting before concluding it was silenced.
+
+**AND ONE THAT STILL HAS NO ESTABLISHED CAUSE**, recorded as unknown rather than guessed:
+`node.diagnostics/the_frames_it_hears_are_recorded` found no FRX record. Reproduced by hand
+afterwards on the same node and it WORKS -- filter include(1), clear to 0, one `vers` ask, then
+`count=5` with 3 records matching the item's own grep. So recording, filtering and rendering are
+all sound and the item's logic is right. Two credible candidates remain and the captured state
+cannot separate them: a lossy console read returning empty (the USB-JTAG console drops what
+overruns its rx ring, which a multi-line `diag` report can), or a first page still holding the
+previous item's records. The item should assert `diag stat`'s count BEFORE reading records, and say
+"the console read came back empty" when that is what happened, rather than accusing the recorder.
