@@ -67,6 +67,8 @@
 | I.30 | a node mid-dump is deaf, and the clear that would end the backlog cannot reach it | **FIXED AND PROVEN 2026-12-08**: three conservative knobs (queue depth 3, fill 75%, 10 frames/60s). Measured 0 of 15 replies before -> 11 of 11 frames received and 9 of 10 replies after, dump 23.4 -> 9/min. Mutation-proved, relay suite 853 |
 | I.32 | "a diagnostics dump starves the GATEWAY's control plane" -- **PREMISE WITHDRAWN**: `ctrl=0` was the wrong counter (mesh frames on the air, not MQTT arrivals); requests do arrive, parse, stage and air during a dump | withdrawn 2026-12-08, same day it was filed. The real counter `ctrl{req=}` now exists. Open remnant: reachability under a SATURATED dump (23/min) is unmeasured | **MEASURED 2026-12-08 (evening): under SATURATION (23.4/min) a node is DEAF -- 15 discriminated asks, all 15 staged AND aired by the gateway, 0 answered, `rx` unmoved on a validated counter. Not servicing order: they never arrive. I.30's title is confirmed, not withdrawn. Plus: the dump self-feeds ~6 records/frame with filter=off** |
 | I.33 | the first full 103-item run: 4 failures, 0 of them firmware | **ALL SIX FIXED AND VERIFIED 2026-12-09**. Every failure was a test asserting what the system never promised (incl. one demanding a SENDER a down frame deliberately does not carry, and one where setup chose a sensor by reading it then the next item re-asked and called it dead). One red suite was my own guard sweep's. Discriminator-by-default still OPEN for Matt |
+| I.34 | a content advertisement the radio REFUSED is counted as an origination: the commit (generation, `told`, `advertised_ms`, sidecar) happens when the frame is BUILT, before `originate()` is even called | **FIXED 2026-12-10.** `READVERTISE_MAX` is 8, so eight refusals silenced an offer permanently, 12h apart, having aired nothing -- and a buffer-starved relay mid-dump (I.30's pool) is the ordinary way to refuse. Found by the first unit test `readvertise()` ever had (friction P.20). Fixed by neither candidate: the commit at build time is RIGHT, so `manifest_untell()` takes back the two fields that claim an audience heard something (`told`, `stat_advertised`) and leaves the generation spent. Both call sites untell; mutation-proved both ways |
+| I.35 | the GATEWAY's content store reads STALE bytes after a file is replaced behind its back: `read()` keeps one `FILE*` open per id, and stdio served a small file wholly from its own buffer | **FIXED 2026-12-10, found on the bench.** `content-validate` recomputed the OLD crc64 from a file whose md5 had demonstrably changed, and the node then advertised that description. Only this backend, and only a write the module did not make -- every path it owns calls `_release()` first. The gateway's store is a plain DIRECTORY, so an operator's `scp` is the ordinary way in. Fixed with an unbuffered stream (in-place rewrite) plus a dev/ino comparison (replace-by-rename); both halves mutation-proved. **It is the read path TRANSFER will serve ranges through** |
 | I.31 | the relay reimplements the node layer, so the PLATFORM's counter set is structurally ZERO there -- and I.28 pointed the relay's STATUS `refused` at it, publishing 0 for every refusal | **defect fixed** 2026-12-08 (STATUS reads the relay's own counter; `node stat` field order aligned). **The missing test now EXISTS and bites**: `node.status/the_refusal_count_moves` proved refused 1->2 then 2->3 on the relay. It needed a DISCRIMINATOR to do so -- sent as a bare `_control` it passed once a day and then failed accusing this entry of being unfixed (friction P.15) |
 
 ---
@@ -2584,3 +2586,152 @@ cannot separate them: a lossy console read returning empty (the USB-JTAG console
 overruns its rx ring, which a multi-line `diag` report can), or a first page still holding the
 previous item's records. The item should assert `diag stat`'s count BEFORE reading records, and say
 "the console read came back empty" when that is what happened, rather than accusing the recorder.
+
+## I.35 The gateway's content store went on reading a file it had already replaced, and said the checksum agreed
+
+**FOUND 2026-12-10, by a system test written that morning for a different reason.** Suite 21's
+rule -- "replacing the bytes under an offer withdraws it" -- had only ever been asked of the relay.
+A twin item put the same question to the gateway, whose store is a plain directory, and it failed.
+
+**WHAT WAS MEASURED, on the bench, with waits between each step so nothing could overlap:**
+
+    plant 96 bytes (md5 6173bfcf...)   ->  content-manifests: crc64 0x689C9F86EB196714
+                                           content-validate:  crc64 0x689C9F86EB196714   agreed
+    overwrite with 96 DIFFERENT bytes  ->  md5 on the box is now ebd77059...
+    ask again                          ->  content-validate:  crc64 0x689C9F86EB196714   STILL
+                                           content-advertise: "advertised to FFF (31 bytes)", gen 3
+
+So the one verb whose entire job is to re-read the bytes and check them returned an answer about
+bytes that were no longer there, and the node then put a description of them on the air.
+
+**THE MECHANISM.** `_filestore_linux_read()` keeps the last-read file open so a chunked download
+does not pay an open per range, and closes it only when a DIFFERENT id is asked for. Two things
+then hide a replacement:
+
+  * **in place** (`cat > file`, a shell redirection, a `cp`): the inode is unchanged, so only
+    stdio could hide it -- and it did. 96 bytes sat wholly inside a 4KB buffer, so `fseek(0)` was
+    answered by moving a pointer inside that buffer and the file was never read a second time.
+    This is the case the bench hit.
+  * **by rename** (`mv new old`, which is how a careful operator avoids a half-written object): the
+    old inode is unlinked but our fd keeps it alive with its contents intact. No amount of
+    unbuffering helps; the handle is simply on a file the store no longer has.
+
+**WHY IT WAS ONLY THIS BACKEND, AND ONLY THIS WAY IN.** Every write path the module owns calls
+`_filestore_linux_release()` first -- `create()`, `destroy()`, `rename()` -- so an insert through
+the node was always safe, which is why the relay can never reach this: its console insert goes
+through `create()`, and nothing else on an esp32 can write SPIFFS at all. The gateway's store is a
+plain DIRECTORY and that is not an abuse of it, it is the reason a directory was chosen over a
+flash image. An operator's `scp` is the ordinary way an object gets replaced there.
+
+**THE FIX, both halves mutation-proved.** `setvbuf(fs->rd, NULL, _IONBF, 0)` on the handle, so
+there is no buffer for an in-place rewrite to hide in; and `fs->rd_dev` / `fs->rd_ino` recorded at
+`fopen` and compared against a `stat()` of the path before the handle is reused, so a rename is
+caught. An `fstat` that fails records 0/0, which cannot match a real file -- unknowable is not
+assumed-good. The handle is still kept, because a sequential walk of one object is exactly what a
+transfer does; what changed is that the cache is now honest rather than absent.
+
+**WHAT IT WOULD HAVE COST IF IT HAD LIVED ANOTHER WEEK.** This is the read path TRANSFER serves
+ranges through. A gateway with one content object holds that handle open indefinitely -- nothing
+else is ever read to displace it, and only a process restart clears it -- so a chunk server built
+on top of it would have served a stale object's bytes to the whole fleet under a manifest
+describing them, and on the OTA path those bytes are a firmware image. The hash check at the far
+end would have caught it and thrown the transfer away, repeatedly, which is the exact failure §3's
+withdraw-on-replace rule exists to prevent: "a failure that looks like a bad radio and is not one".
+
+**AND A SECOND, SMALLER THING THE SAME ITEM FOUND.** `offer_advertise()`'s mqtt branch in
+`lib/channel.sh` used `_control`, which publishes and returns, so it handed its caller the REQUEST
+and never the node's answer -- a test polling for a refusal reason could not have seen one however
+long it waited. The console branch beside it returns what the node said. Both existing callers were
+on the console, and suite 25 -- which does want the answer over mqtt -- reached PAST the helper to
+`_control_read` to get it, which was the tell nobody read. A branch no test takes has no verdict on
+it. Fixed to `_control_read`; no existing caller changes behaviour.
+
+**REGRESSION GUARD:** `test_node_filestore_linux.c::test_bytes_replaced_underneath_it`, which
+drives both replacement routes against a real directory. Removing the `setvbuf` fails the in-place
+assertion only; removing the dev/ino comparison fails the rename assertions only.
+
+## I.34 A content advertisement the radio REFUSED is accounted as if it aired, and eight of those silence an offer nobody ever heard
+
+**FOUND 2026-12-09, by writing the first unit test `iotdata_node_content_control_readvertise()` has
+ever had.** Not found by reading the code -- a by-function audit of the content module named the
+function as untested (friction P.20), and the test written to close that gap failed the moment it
+was pointed at a radio that says no.
+
+**THE CHAIN, all current code.** Both apps call this once per content tick and log only its non-zero
+return (`relay_node_content.h:146`, `iotdata_gateway_node_content.h:163`):
+
+    const uint32_t said = iotdata_node_content_control_readvertise(now_ms);
+    if (said != 0u) ESP_LOGI(..., "content: %06x re-advertised", said);
+
+1. `manifest_due()` names an offer whose cadence has come round (`READVERTISE_S`, **12 hours**).
+2. `manifest_advertise()` builds the frame and then **commits the whole state change** --
+   `generation++`, `advertised_ms = now`, `told++`, `stat_advertised++`, and a sidecar write to the
+   store (`iotdata_node_content_manifest.h:828-852`).
+3. Only THEN does `readvertise()` hand the bytes to `originate()`. It returns false.
+4. `readvertise()` returns 0. The commit stands. The caller logs nothing.
+
+**WHAT IT COSTS.** `READVERTISE_MAX` is **8**: after `told` reaches it, `due()` skips the row for
+good -- deliberately, and correctly, because "a cap on SAYING is not a revocation". So every refused
+frame permanently spends one of an offer's eight lifetime originations, and the next attempt is
+twelve hours away. Eight refusals and a node stops volunteering an object it is still holding and
+will still serve to anyone who asks -- except that nothing CAN ask, because an advertisement is not
+requestable (there is no "send me your manifest"; see `test_re_origination_is_what_keeps_an_offer_discoverable`).
+That is four days of calendar time, and the only trace is `stat_advertised` reading 8.
+
+**THE REFUSAL IS ORDINARY, NOT EXOTIC.** On the relay `originate` is `node_downstream_originate()`,
+which returns false as soon as `buffer_acquire()` yields `BUFFER_NONE` (`relay_node.h:1100`) -- pool
+exhaustion. A paged diagnostics dump is exactly what exhausts that pool, which is I.30's whole
+subject. The two features are independently correct and meet badly.
+
+**WHY THIS READS AS AN OVERSIGHT RATHER THAN A DECISION.** The commit site already reasons about
+this hazard one step in, immediately above the bump:
+
+> Only once the frame is actually built: a bump spent on a manifest that would not fit the buffer
+> would make the next one look like a refresh of something nobody ever heard.
+
+The BUFFER case was carried through. The TRANSMIT case is the same sentence one layer out, and was
+not.
+
+**STATE: FIXED 2026-12-10, and by neither of the two candidates above.** Both were framed around
+the commit, and the commit turned out to be right: `advertise()` must commit at BUILD time, because
+the generation and the bytes have to agree and nothing below it knows whether a radio will take the
+frame. What was wrong was not WHEN the state changed but WHAT survived a refusal.
+
+So the fix separates the two things the commit conflates:
+
+  **a generation SPENT** -- `generation`, `advertised_ms` -- stays spent. That value went into bytes
+  which may already be half out of a buffer, and re-using it on the next tick is the one outcome
+  actually worth avoiding. Four bits wrapping at sixteen is cheap, and the operator path's own
+  comment had already said so.
+
+  **a statement MADE** -- `told`, `stat_advertised` -- does not. Nobody heard anything. Eight
+  statements against a twelve-hour cadence is the expensive counter, and the only one that is
+  terminal.
+
+`iotdata_node_content_manifest_untell()` takes back exactly the second pair, and the glue calls it
+on a refusal. It is the narrow counterpart of `retell()`, which already existed for the operator
+path -- so the vocabulary for "that did not count" was half built already. It needs **no store
+write**: the sidecar holds the wire form, generation and expiry, and neither moved; `told` has
+always been RAM-only, so a restart starts a run from the top regardless.
+
+Three details worth keeping:
+
+  * the **cap crossing** fires `stat_toldEnough` once as `told` reaches MAX, so stepping back over
+    it has to un-fire it, or one fleet that stopped listening would be reported as two.
+  * `told` **saturates** at 0xFF in a build with the cap off, where `advertise()` skips its own
+    increment -- so `untell()` skips the decrement there too, rather than inventing a statement to
+    take back.
+  * **the operator path untells as well** (`content-advertise`). Its existing comment accepts the
+    cost of a spent generation, which `untell()` does not touch, so there is no contradiction -- but
+    an operator told "could not be put on the air" must not then read `advertised` as though it had.
+
+**WHAT WAS DELIBERATELY NOT DONE:** widening `READVERTISE_MAX`, which would have traded a silent
+permanent failure for a slower one.
+
+**THE TEST NOW HOLDS THE FIX DOWN.**
+`test_node_content_lifecycle.c::test_a_refused_transmission_does_not_spend_a_statement` -- renamed
+from `..._is_counted_as_an_origination`, which is what it asserted while this was open. Nine of its
+eleven assertions fail with the cadence `untell()` removed (the two that do not are true either way
+and correctly so), and the last two alone fail if `untell()` is mis-wired to run on SUCCESS too --
+so both halves are load-bearing: the correction happens, and it does not overshoot. Its sibling
+`test_the_readvertise_cadence_glue` covers the function's other four paths, which were all correct.
