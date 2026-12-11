@@ -196,6 +196,7 @@ Subject and action are the wire; the name is what a console and a manager call i
 | `content-manifests` | `CONTENT` 0x07 | 0x07 `MANIFEST_LIST` | none -- to the node's own console |
 | `content-advertise` | `CONTENT` 0x07 | 0x08 `ADVERTISE` | content-audience |
 | `content-revoke` | `CONTENT` 0x07 | 0x09 `REVOKE` | content |
+| `content-forget` | `CONTENT` 0x07 | 0x0A `FORGET` | content |
 
 **The STATUS subject carries the stations and filters verbs**, which looks odd beside `NODE` and is
 right: those tables are REPORTED inside STATUS, so mutating them is a verb about that subject. A

@@ -2735,3 +2735,920 @@ eleven assertions fail with the cadence `untell()` removed (the two that do not 
 and correctly so), and the last two alone fail if `untell()` is mis-wired to run on SUCCESS too --
 so both halves are load-bearing: the correction happens, and it does not overshoot. Its sibling
 `test_the_readvertise_cadence_glue` covers the function's other four paths, which were all correct.
+
+## I.36 A UART that OVERFLOWS says nothing, and twice in one day that silence cost hours -- **OPEN, tracked for later (Matt, 2026-12-10)**
+
+ESP-IDF raises `UART_FIFO_OVF` (the 128-byte hardware FIFO filled before the ISR drained it) and
+`UART_BUFFER_FULL` (the ring buffer filled before the app read it) as `uart_event_t` values. We read
+neither, so a frame lost to either cause moves NO counter anywhere in the system.
+
+**That silence is the common thread through both of 2026-12-10's bugs.** The 119-byte tear
+(frames cut at a constant size because the FIFO thresholds never fired against an E22 pacing bytes
+at the AIR rate) and the flash-write deafness (the UART ISR living in flash-backed cache, unable to
+run while a flash write disabled it -- 50% of frames lost on a relay whose blackbox recorder wrote
+every frame it heard) both presented as content transfers that stalled while every counter in the
+content layer reported health: `asked=1 served=1 chunks=6 skipped=0 stale=0 broken=0`. Hours went
+into the TRANSMITTER because nothing pointed at the receiver. What finally found it was a throwaway
+flood instrument carrying its own sequence numbers -- i.e. an instrument built from scratch to
+supply the count the driver already knows and discards.
+
+**IT IS NOT A FREE READ, which is why this is an issue and not a one-liner.** `d_hardware_uart.h`
+installs the driver with no event queue at all:
+
+```c
+uart_driver_install(port, rx_buf_size, tx_buf_size, 0, NULL, ESP_INTR_FLAG_IRAM);
+/*                                                  ^  ^-- no queue handle
+                                                    \---- queue size 0 */
+```
+
+So the events are not merely unread, they are never delivered. The work is: give the install a real
+queue, find a drain point (a task, or a poll from a loop that already runs), and keep two saturating
+counters per port. The drain must not become a new way to be late -- a queue that fills is itself a
+silent loss, which would be this issue recursively.
+
+Worth reporting where the existing counters are read, so an overflow shows up beside the content
+layer's own figures rather than needing a separate look.
+
+RESIDUAL: ~8% frame loss remains under a two-node flood after the IRAM fix, against a gateway that
+independently reports ~14% end-to-end bench loss -- so the residual may simply BE the bench. There
+is no counter behind it either way, which is the point of this issue.
+
+## I.37 The re-ask could never be answered in time: a transfer's retry path was five seconds short of useless -- **DEFECT FIXED 2026-12-11**
+
+A content transfer paces its retry on `quiet_ms` and re-asks after **25s** of silence
+(`RELAY_CONTENT_REASK_S`, in the relay application). The store abandons an insert that has taken no
+bytes for **30s** (`IOTDATA_NODE_CONTENT_INSERT_TIMEOUT_S`, in the platform's content module). The
+two numbers lived in headers that cannot see each other and nothing compared them, so the answer to
+a re-ask had five seconds to arrive -- against a holder that drains its down queue on its own tick
+with 6-9s of jitter, which is the relay's OWN comment three functions away.
+
+So the retry path, which both headers reason about at length and which the host suite exercises
+through a simulated clock, **could not fire in time once on real hardware.** One lost frame ended a
+transfer outright, and the only recovery was a human typing `cont fetch` again.
+
+**MEASURED, not reasoned.** Offer the relay an object and then delete the bytes from the holder, so
+no answer can ever come, and watch the requester's own counters:
+
+```
+## t=0   content: fetch 001014 -- ok
+## t=7   fetching 001014 0/128 bytes, attempt 1, asked=1 served=0 chunks=0 skipped=0 stale=0 broken=0
+## t=21  fetching 001014 0/128 bytes, attempt 1, asked=1 ...
+## t=28  fetching 001014 0/128 bytes, attempt 2, asked=2 ...      <-- the re-ask
+## t=36  content: nothing in flight                               <-- the store gave up at ~30s
+```
+
+Four healthy counters and no object, which is the same signature as the tear and the deafness
+(I.36) and is why this is filed beside it: **every layer reported success at what it was
+individually responsible for.** The requester asked twice, as designed. The store reclaimed a
+stalled slot, as designed. Nothing was responsible for the relationship between them.
+
+**THE FIX IS A PER-INSERT TOLERANCE, because one number cannot serve both feeders.** A console
+upload is a continuous paced stream, so 30s of silence means the cable is dead and the slot should
+go back quickly -- short ON PURPOSE, so the uploader's own retry can start a fresh insert instead of
+being refused by the dead one. An over-air transfer is a conversation, where 30s of silence means a
+re-ask is in flight. `insert_begin` therefore takes a `stall_s`, 0 asks for the cable default, and
+`iotdata_node_content_transfer_begin` passes its own. A parameter rather than a setter called
+afterwards: a setter can be forgotten, and the symptom of forgetting it is the silent failure above.
+
+**AND THE RELATIONSHIP IS NOW A STATIC ASSERT**, in the one module that can see all three numbers:
+
+```c
+_Static_assert(STALL_S >= 2 * REASK_S + ROUNDTRIP_S,
+    "a transfer's quiet tolerance must admit two re-asks AND the round trip each one needs");
+```
+
+25s re-ask, 20s round-trip allowance (the HOLDER's tick, not the air -- sizing it from airtime at
+2.4 kbps is the mistake that produced the 5s window), 90s tolerance, two retries. Two and not one
+because the residual frame loss on this bench is ~8% and the exchange has two frames in it.
+
+The relay's own constant is now an alias for the asserted one rather than a second opinion about it.
+
+**WHAT THIS IS THE SEAM FOR.** The agreed transfer policy carries a `stall_hours` of its own -- the
+outer bound on a whole transfer, "fail if no progress for three days". That is a different quantity
+from this one, which bounds the store's patience with a single insert; when the policy lands it
+supplies this value per transfer and nothing else has to change.
+
+**HOW IT WAS FOUND**, worth recording because it was not found by a test: by reading the two
+constants while sizing the timeouts of a suite that fetches four objects in a row. At ~8% loss per
+frame that suite would have failed about one run in three, and every failure would have read as a
+dropped frame or a radio fault -- which is what the last two days of these have all looked like.
+
+## I.38 `esp32-tool` sent a console verb the nodes stopped having, and the node's own help text named the same dead word -- **FIXED 2026-12-11**
+
+The console vocabulary gives every node TLV ONE four-letter verb: `recv`, `vari`, `ctrl`, `diag`,
+`cont`, `requ`. An application translates its own verb into the CONTROL vocabulary's longer spelling
+before dispatching -- the relay's `cli_cmd_cont` does this, and its comment says why: comparing
+against the console's word downstream is what made `cont fetch` fall through to the vocabulary, find
+no `content-fetch` and answer with the help.
+
+`esp32-tool` sits UPSTREAM of that translation and was sending the downstream word:
+
+```
+$ esp32-tool command -p /dev/ttyACM0 -r 'content insert'
+unknown command 'content' (try 'help')
+$ esp32-tool command -p /dev/ttyACM0 -r 'cont insert'
+content insert <id> <bytes> <crc64>          <-- and the USAGE names the dead word too
+```
+
+So every cable upload failed, and the harness reported *"could not put f1b001 onto 'relay' in three
+tries -- content insert: the node did not accept it"*, which reads as a device refusing a file.
+
+**WHY IT SURVIVED: no test took that path.** The only cable uploads in the system suite are in the
+manifest suites; the transfer work this week inserted into the GATEWAY instead, which is a file copy
+over ssh and touches no console at all. The first manifest suite to run after the console
+unification caught it immediately -- it was run on 2026-12-11 only because the per-insert `stall_s`
+of I.37 had touched the console upload's caller and that path was the one thing the day's bench work
+had not exercised. **A path no suite exercises has no verdict on it** (friction P.21), and the
+corollary for tools is that a tool is a path.
+
+**THIRD INSTANCE OF ONE PATTERN.** A second table of names living outside `iotdata_node_control.h`
+rots at a rename and fails at the far end: the gateway control tool's JS `COMMANDS` table (twice,
+guarded since 2026-10-10 by `check-vocabulary` in `control/`), the relay's own verb table, and now a
+Python string literal. Where a static gate is possible it should exist; where it is not, the guard is
+running the suite that uses the path.
+
+Fixed both halves: `CONTENT_VERB = "cont"` in esp32-tool with the coupling written down, and
+`IOTDATA_NODE_CONSOLE_CONTENT_VERB` in `iotdata_node_console_content.h` so the usage text states the
+verb a user types -- the module cannot discover it, because by then it has been translated.
+
+## I.39 A node could be told about four of its gateway's objects at a time, and the refusal was correct -- **GAP CLOSED 2026-12-11**
+
+**WHAT IT WAS.** `IOTDATA_NODE_CONTENT_PER_ORIGIN_MAX` was `(MANIFESTS_MAX + 1) / 2` -- half the
+table, four rows of eight -- and it was a BUILD CONSTANT. That is the right shape against the threat
+it was written for (one chatty or broken node must not mint ids until the gateway cannot get in) and
+the wrong number for the topology this fleet actually has. In a star where the gateway is the only
+holder anybody hears from, half the table is reserved for origins that will never use it.
+
+**HOW IT PRESENTED.** `node.content_transfer_many` used exactly four of the gateway's offers, and
+its second item could never be given a fifth: `waited 45s over 2 look(s) for: 001013`. Nothing was
+broken. The cap was four, the first item had used all four, and the refusal was the module doing its
+job -- which is why the test had to be split into a file of its own rather than fixed.
+
+**AND THE REFUSAL WAS INVISIBLE.** `stat_crowded`, `stat_full` and `stat_capped` were incremented at
+four sites and read by NOTHING: not `iotdata_node_status_content_t`, not the console, not the
+inventory. Their own comment said they existed so that is "a thing to be able to read off a node".
+So a correct refusal presented as a lost frame, and an afternoon went into the radio.
+
+**WHAT IT IS NOW.** Four CONFIG rows, filling content's block exactly (0x68-0x6F is eight ids;
+these are 0x6C-0x6F, and a fifth row for this subject needs a decision about where the next block
+goes):
+
+| row | type | default | |
+|---|---|---|---|
+| `CONTENT_OFFERS_MAX` | u8 0..8 | 8 | rows this node will fill. **0 means hold none**, not "the whole table" |
+| `CONTENT_OFFERS_ORIGIN_PCT` | u8 0..100 | **75** | one station's share **of the configured max** |
+| `CONTENT_OFFERS_EXPIRE_M` | u16 | 0 (off) | forget a HEARD offer older than this, whatever it claimed |
+| `CONTENT_OFFERS_FULL` | u16 | `OLDEST\|PROTECT_CLAIMED\|PROTECT_HELD` | what to do when a cap bites |
+
+**A PERCENTAGE, AND OF THE CONFIGURED MAX RATHER THAN THE TABLE.** An operator who narrows the total
+expects the share to narrow with it, and a percentage is the only form in which one default is right
+for a two-row node and a sixteen-row one. 75% of 8 is 6, which leaves exactly TWO rows for everybody
+else -- and two is §3's own floor, because one advertiser may offer SEVERAL FLAVOURS of one thing (a
+whole image and a patch against it, each its own content id) and a share below two would stop the
+endpoint ever having that choice. So the default gives one holder as much as it can while still
+leaving a second advertiser the minimum it needs to say one complete thing. Truncating, not rounding:
+a cap that rounded up would be wider than asked for.
+
+**ZERO MEANS NONE, AND THAT IS THE ONE DECISION WORTH ARGUING ABOUT.** The other convention -- 0 as
+"no limit" -- is used three times in the same file and was what `PER_ORIGIN_MAX` itself used. The
+difference is what a MISTAKE costs: if 0 meant "the maximum", an operator typing 0 to mean "accept
+nothing" would get the widest setting there is, silently, on the node they were trying to restrict.
+Wrong in the permissive direction is the expensive direction -- the same shape as I.26's scope parser
+answering an unknown word with the default three groups, WIDER than asked.
+
+**THE RULE IS AN ENUM IN THE LOW NIBBLE, NOT INDEPENDENT BITS.** OLDEST and NEWEST are mutually
+exclusive choices of victim, so as two bits they admit `0x3`, a value that cannot be obeyed and would
+have to be given an invented meaning. Four bits of enum plus modifier flags above is the VARIANT
+key's shape and leaves thirteen rules and ten modifiers spare. **An unrecognised rule reads as
+REFUSE**: a config value is operator input, and the conservative answer to "I do not know what you
+asked for" is to keep what we have.
+
+**WHAT THE VICTIM RULE IS NOT.** §9 gives the module the choice by least-recent DEMAND, and demand is
+a signal the requester supplies and nothing here supplies yet. That is why the refusal path used to
+carry *"NO EVICTION POLICY, deliberately"*. The reasoning was right and is unchanged; what changed is
+that doing NOTHING turned out to have its own cost, and that re-origination gives a signal which is
+not demand but is not nothing: §3 REQUIRES an advertiser to re-state a live offer, so `stated_ms` is
+"when somebody last took the trouble to say this is still true". **Demand-ordering remains the better
+rule and remains unbuilt.**
+
+**TWO HALVES, AND THE SECOND IS THE ONE THAT MAKES IT A CAP.** Admission decides what gets in; the
+TICK trims a table that predates the policy. Without the second, narrowing a cap on a node already
+holding more would do nothing until those rows aged out on their own -- a node told to hold three
+would sit on eight and the operator's instruction would read as ignored. A trim always has an order
+(OLDEST where the policy gives none), because "do not evict to let a new offer in" is an answer an
+operator is entitled to give and "do not obey the cap I just set" is not an answer to that question.
+**Never our own rows, either way**: what we advertise is withdrawn by withdrawing it.
+
+**THE BROOM IS CLAMPED AT RECEIPT AS WELL AS SWEPT AT THE TICK**, and that is not belt-and-braces:
+`iotdata_node_content_manifest_remaining_m` is a question about a ROW, asked in a dozen places
+including four applications' log lines, and it has no table to consult. Clamping at receipt writes
+the policy's life INTO the row, so every figure a reader sees is already the effective one. The tick's
+own check is what makes a SHORTENED policy bite rows already held. Together they leave exactly one
+window where a reported figure can exceed the policy: a row that arrived under a longer broom,
+between the change and the next tick. Widening that accessor across four apps to close a one-tick
+window would cost more than it buys. The two counters say which clock took a row -- `stat_expired`
+when the offer ran out of the life we gave it, `stat_swept` only for the case the clamp cannot reach.
+
+**AND THE COUNTERS HAVE A READER NOW.** `cont manifests` ends with the caps it is actually holding
+itself to and, when any of them is non-zero, the refusals:
+
+```
+content: 2 offers of 8 held (table 8, 6 per station)
+content: crowded 0, full 0, capped 0, evicted 3, swept 0, refused 0
+```
+
+The summary line used to say "of 8 tracked", which was true while 8 was the only answer there was; a
+node held to three rows would have reported three offers "of 8" and read as having five free. One
+line for the counters, and only when there is something to say -- a row of zeros on every listing
+trains a reader to skip the line, which is how a non-zero one gets missed.
+
+**THE DUPLICATE THAT CANNOT SILENTLY DIVERGE.** `iotdata_node_config_content.h` is a row-definition
+header with NO INCLUDES, and the applications expand its rows at a point of their own choosing --
+the gateway expands them BEFORE it includes the content module. Naming the module's constants from
+there compiled on the relay and broke the gateway's unit build, which is a latent break in every
+future app. So the config header carries LITERAL copies and the bottom of
+`iotdata_node_content_manifest.h` -- the one place that can see both sets -- carries a
+`_Static_assert` per value, guarded on the config header having been included. Verified by mutation:
+changing one copy fails the gate.
+
+**TESTED.** Host: `test_the_offers_policy_is_configurable` in `test_node_content_manifest.c`, which
+runs in both the dimensioned build and the two-row `_tight` one -- the build that caught a literal
+`3` in the test itself. Three mutations of the trim are each caught. Hardware: `test_28` pins the
+four rows at their ids, types and bounds and that none of them needs a reboot;
+`test_33_content_manifest_offers_policy` proves the seam -- that a non-default policy reaches the
+module and is reported, and that a cap narrowed below what a relay is already holding brings the
+table down on the next tick with the eviction counted. Both green on the bench, first run.
+
+### Still open, DELIBERATELY: `PROTECT_OTA`, and why a MANIFEST will not be carrying a kind
+
+`PROTECT_OTA` was asked for and is not built. The eviction policy can protect a row a consumer has
+CLAIMED and a row we hold BYTES for -- both of which mean "we already spent something on this" -- but
+it cannot protect the OFFER for a firmware image we have not fetched yet, because nothing in a
+manifest distinguishes that offer from one for a thumbnail.
+
+**AND THAT IS THE DESIGN, NOT A HOLE IN IT** (Matt, 2026-12-11, confirming the original decision).
+The first version of this entry called the missing kind a protocol gap and proposed appending a byte
+after the name under §3's forward-compatibility rule. Wrong on the premise. **A MANIFEST has no kind
+on purpose: there are too many kinds.** One enum on the wire means every application that ever wants
+a new kind needs a protocol revision to get it, and the revision has to be agreed by everybody who
+speaks the protocol in order to benefit one node. So the decision was to carry the NAME -- which a
+manifest already has, which costs nothing to extend, and which nobody has to agree on -- and leave
+it to the SPECIFIC APPLICATION to read that name and decide what the object is and how much it
+matters.
+
+**SO THE SHAPE OF `PROTECT_OTA`, WHEN IT IS BUILT, IS NOT A WIRE FIELD AND NOT A BIT IN THIS
+POLICY.** `iotdata_node_content_manifest.h` cannot know what a name means and must not start
+guessing at prefixes: that would be this module adopting one application's naming convention as
+protocol. The honest shape is a PREDICATE THE APPLICATION SUPPLIES -- it reads the name, it knows its
+own conventions, the policy asks it "is this row precious" when it is choosing a victim. Same
+inversion as the originate callback and `store_is_persistent`: the module stays ignorant and the
+application stays in charge. **Not being built yet, by Matt's instruction.**
+
+A smaller question is left over and is not the same one: `IOTDATA_CONTENT_KIND_*` exists (FIRMWARE
+0x0, COREDUMP 0x1, SNAPSHOT 0x2, THUMBNAIL 0x3) and RECEIVE advertises a MASK over it, so there is a
+kind vocabulary on the wire in one place and deliberately not in the other. Worth settling what that
+mask is FOR before anything relies on it, but it is a separate thread from this one.
+
+## I.40 A manifest destroyed the bytes it contradicted and THEN got refused, and said it had superseded them when it had not -- **TWO DEFECTS FIXED 2026-12-11**
+
+Found by reading the reception path end to end before the transfer work leans on it, rather than by
+a failure. Both are in one block of `_iotdata_node_content_manifest_apply` and both are about ORDER
+rather than about any single rule.
+
+### (a) Destroy first, refuse afterwards
+
+The supersede -- *the bytes we hold disagree with what is now being said about this id, so they are
+not the object this manifest describes* -- ran ABOVE the caps. So:
+
+1. a frame arrives naming an id we hold bytes for, with a size that disagrees
+2. the bytes are **deleted**
+3. the per-origin share refuses the row
+4. the node now has neither the object nor any description of what replaced it
+
+**Reachable, and the offers policy made it routine.** `row == NULL` is the only path that can
+refuse, and bytes-with-no-row is an ordinary state: a file put there by cable, a description that
+expired, and -- since I.39 -- one that was EVICTED. Adding eviction made this reachable far more
+often, which is the sort of thing worth looking for after changing a lifecycle.
+
+Same family as *"nothing off the air may touch an offer of ours"* (the §8 note above), which was
+also a refusal sitting after the delete it was supposed to prevent. **The general rule, now stated
+in the file: every refusal in `apply()` happens before anything in the store is touched.**
+
+**The fix costs one thing and it is the cheap one.** A refusal can now happen after the cap block has
+evicted a row to make space -- a heard offer given up for an arrival that did not land. That is a row
+the next arrival would have taken anyway, against BYTES that may have cost an hour of airtime. When
+only one of two things can be destroyed on a statement that might be refused, it must not be the
+bytes.
+
+### (b) The delete's answer was ignored, and the counter said the opposite of what happened
+
+`iotdata_node_content_delete` **refuses** while an insert is live on that id, or while a consumer is
+working on it -- the store guards itself properly. `apply()` threw that answer away with a `(void)`
+cast, incremented `stat_superseded`, and wrote the new description into the row anyway. Result:
+
+* the row states a size and a hash that the bytes on disk AND the transfer in flight both contradict
+* `stat_superseded` claims the bytes were replaced when they are untouched
+* nothing anywhere knows the row is a lie
+
+**This is the one the transfer work would have hit.** It needs a re-fetch to reach -- the object has
+to already exist for `stat()` to see it, because a first fetch stages into scratch under another id
+and there is nothing yet for a manifest to contradict -- and a re-fetch of an object whose
+description has moved on is precisely the ordinary case in OTA.
+
+Fixed: **a description we cannot make true is not recorded.** Refuse with `ERR_STATE`, count it as
+`stat_busy` (a distinct thing from crowded or full), and let §3's required re-statement bring the
+manifest back once the transfer has finished.
+
+**Both verified by mutation**, which is the only way to know a test of an ordering is testing the
+ordering: reverting the move fails *"AND THE BYTES ARE STILL THERE"*; reverting the `(void)` fails
+*"a manifest it cannot make true is refused"*. New host item
+`test_nothing_is_destroyed_for_a_statement_that_is_then_refused`.
+
+### (c) The counters say more, and `foreign` was the one I left off
+
+I.39 gave these counters their first reader and printed seven of sixteen. `stat_foreign` was not
+among them, which was the wrong seven: it is **§8's refusal** -- a frame off the air naming an id
+belonging to THIS station, which is either our own advertisement coming back off a relay or somebody
+else claiming our content, and *a down frame carries no sender so the two are indistinguishable*. It
+is the one figure that can mean the node is under attack rather than merely busy or misdimensioned.
+
+Two lines now, because they answer two different questions, and sixteen figures on one line is a line
+nobody reads:
+
+```
+content: refused -- foreign 0, malformed 0, stale 0, crowded 0, full 0, busy 0, capped 0
+content: lost -- expired 0, swept 0, evicted 3, revoked 0, superseded 0   (the last two destroyed bytes)
+```
+
+### (d) Clarified, not changed: reception deliberately does not screen the `encoding`
+
+`encoding` ([type:4][compression:4]) is a wire field, stored and re-emitted verbatim, and nothing
+asks whether this node could decode it. Next to the RECEIVE mask -- where a node states what it
+accepts -- that reads as a hole. It is not one: **a relay must hold what it cannot decode.** Keeping
+a description so the sensors behind it can discover an object is its entire job, and it may have no
+inflate at all. Screening arrivals by local decodability would make a relay silently useless for
+exactly the content that most needs relaying.
+
+So the decodability question belongs to **whoever decides to FETCH**, not to reception: holding a row
+costs one slot, while fetching costs airtime, battery and flash. Written into the file at the point
+where it looks missing, because the transfer work is where getting this wrong in either direction
+becomes expensive.
+
+### Still open, and NOT built -- the two that need Matt
+
+**(i) WITHDRAWN -- I proposed a fix that is not implementable and would be wrong if it were.** The
+suggestion was to plumb "the envelope's source station" through `node_content_attach`'s callback so
+the module could ask whether the station re-stating an id actually owns it. Two things wrong with it:
+
+* **A down frame carries no sender.** This file says so already, in the §8 note above and in the
+  supersede test's own comment -- which I had quoted earlier the same day. There is nothing in the
+  envelope to plumb; the gap is not in the callback signature.
+* **And the last hop is the wrong thing to test anyway.** An advertisement FLOODS: it arrives off
+  whichever relay heard it, not from its author. A rule keyed on the last hop would reject every
+  legitimately relayed offer, which is most of them. In a flooding broadcast network "who handed me
+  this frame" is simply not the question.
+
+**AND `sig_id` IS NOT THE ANSWER EITHER -- a second wrong guess, from reading a field's NAME.** I
+then pointed at `sig_id` as "a signature over the manifest" and "where authenticity goes when it is
+built". It is neither. §7 defines the signature stream as *another content-id whose bytes are 8-byte
+hashes of fixed 2 KiB blocks of the target object* -- a block-hash list, so a node can find WHICH
+2 KiB block is corrupt and re-fetch ten frames instead of 512 KiB. The spec pre-empts exactly this
+misreading: *"Eight bytes is chosen for integrity, not authenticity -- and should not be 'upgraded'
+to 32."* It is mandatory to PROVIDE and optional to USE, with `sig-id = 0` as the base case so the
+recursion terminates. **There is no signature over a manifest at all, and none is wanted.**
+
+**THE WHOLE CONCERN DISSOLVES, AND §8 HAD ALREADY SAID SO** -- "the security model, stated as a
+decision", which is the section I should have read before writing any of this:
+
+> - Integrity on the air: the gross hash, and optionally the block-hash stream.
+> - **Authenticity inside the payload**: an OTA's own firmware signature lives *within* the package
+>   and is checked by the OTA code before anything is flashed.
+> - **Therefore the protocol needs no cryptography at all.**
+
+A forged manifest cannot make a node run untrusted firmware -- the payload's own signature stops that
+at apply time -- and cannot deliver different bytes under a stated hash. What it CAN do is waste
+airtime, revoke something, or rewrite a name. That is an **availability** exposure and not an
+authenticity one, and availability is precisely what the per-origin share, the expiry ceilings, the
+re-origination floor and the table caps are for. **The module already aims the right defences at the
+right threat.** `sig_id` being stored and never used is §7's block verification unbuilt -- explicitly
+"optional to use", and the FETCHER's decision because it pays the airtime -- which is transfer work,
+correctly parked, and not a defect.
+
+**TWICE WRONG ON ONE QUESTION, BOTH TIMES BY REASONING INSTEAD OF READING** -- first inventing a
+sender field the architecture does not have, then inferring a mechanism from the word "signature".
+What was actually broken in that area was found the other way, by following `t->station` to see who
+writes it: **I.41**.
+
+**(ii) Nothing ever reclaims bytes that no description covers.** `iotdata_node_content_begin` reaps
+*scratch* (incomplete staging) and that is all. When a heard offer expires, is swept, is evicted or
+is revoked, the ROW goes and the bytes stay -- the tick forgets a sidecar only for `local` rows. The
+store refuses an insert with `ERR_SIZE` once `space()` is short, and nothing reclaims, so a node that
+hears and fetches offers eventually stops being able to receive anything, with `stat_insert_failed`
+rising and no statement of why.
+
+Three candidate answers, and the choice is a policy question rather than a bug: do nothing and let
+the operator delete; delete on expiry when nothing owns the bytes and no insert is live (cheap,
+self-maintaining, and it throws away an object a consumer had not got round to claiming); or count
+and report undescribed bytes and give the operator a fifth config row. **The transfer work is what
+makes this bite**, because until now almost nothing arrived to orphan.
+
+## I.41 §8's only protection for our own content was checked against a station the node had stopped being -- **DEFECT FIXED 2026-12-11**
+
+**WHAT IT WAS.** `iotdata_node_content_manifests_t` holds `uint16_t station` -- who we are, for §4's
+allocation -- and it was written **once**, by `init()`, and never again. The station is not constant:
+
+* `iotdata_node_station_restore()` sets it from settings at boot. That one is harmless: the restore
+  runs before `content_begin` in both applications, so the table is initialised with the right value.
+* `iotdata_node_station_adopt()` sets it **at runtime, from a SETTINGS frame off the air.** The
+  relay does it in `relay_node.h` and the gateway in `iotdata_gateway_node.h`, where the comment says
+  the point out loud: *"a written station takes effect NOW, so the reply goes out as who we have
+  become rather than as who we were"*. It also resets the node's sequence -- adoption is treated as
+  becoming a new node.
+
+Nothing told the offers table. So from the moment a node was adopted until the next reboot, the table
+compared against the station it used to be -- and every consequence runs the dangerous way:
+
+* **OUR OWN IDS UNDER THE NEW STATION STOP BEING PROTECTED.** §8 gives a manifest no authenticity, so
+  `_is_ours()` is the only thing standing between a 38-byte revocation off the air and a gateway's
+  image. With a stale station it answers false for every id we actually own. **The node running with
+  that guard pointed somewhere else is precisely the node that was just commissioned into a fleet.**
+* **AND FOREIGN OFFERS IN THE OLD RANGE ARE REFUSED** with `ERR_STATION` and counted as
+  `stat_foreign` -- which, now that counter is visible (I.40c), reads as somebody claiming our content
+  when it is us holding the wrong idea of who we are.
+* **`author()` REFUSES OUR OWN NEW IDS** for the same reason, and would permit authoring ids that now
+  belong to somebody else.
+
+**THE SHAPE OF IT:** a module holding a COPY of a value that lives somewhere else and changes. The
+same class as the config defaults duplicated across two headers earlier the same day (I.39), and the
+same class as the control tool's name table (I.38). The copy is not the mistake -- this module
+deliberately includes nothing and takes what it needs by value -- *never re-asserting it* is.
+
+**FIXED by re-asserting on the tick, not by a setter at each adoption site.** Same reasoning as
+I.39's policy: a value re-stated every pass cannot go stale, and cannot be forgotten by the third
+application to wire this up. `iotdata_node_content_manifests_station_set(t, c, station)` is a no-op
+when nothing changed, and the gateway takes the station as a TICK PARAMETER exactly as it already
+does on `begin()` -- that module sits below the node in the gateway's include DAG and asks for what
+it needs rather than reaching up for `s_inode`.
+
+**AND A CHANGE DISOWNS OUR OWN ROWS THAT ARE NO LONGER OURS.** After re-stationing, a `local` row
+under the old station's range describes content we are not entitled to advertise -- advertising it
+would be this node claiming another station's ids, the exact thing `author()` refuses. The row goes
+and is counted (`stat_disowned`). **The BYTES STAY**: they are still on the disk and still ours to
+hand over by cable, and destroying content because a node was renumbered would be a far worse trade
+than leaving it undescribed. (It does leave them undescribed, which is open item (ii) of I.40.)
+
+**0 STILL MEANS "NOT TOLD"** and is not a re-stationing: a node that does not yet know who it is has
+not become somebody else, so it disowns nothing. Asserted, because the tick calls this every pass and
+a node whose station reads 0 for one pass must not have its table emptied.
+
+**Three mutations, each caught**: never updating the station fails *"§8 protects the ids we own NOW"*;
+deleting the bytes on a change fails *"a renumbering is not a reason to destroy content"*; treating 0
+as a re-stationing fails *"being un-told disowns nothing"*. Host item
+`test_the_station_is_re_asserted_and_a_change_disowns_our_rows`.
+
+## I.42 A manifest off the air could state eight times the protocol's own maximum size, and be recorded -- **DEFECT FIXED 2026-12-11**
+
+`iotdata_content_manifest_encode()` refuses a `size` above `IOTDATA_CONTENT_SIZE_MAX` (0x200000, 2
+MiB). `iotdata_content_manifest_decode()` enforced nothing: `size` is a `u24`, so any value up to
+0xFFFFFF -- **16 MiB, eight times the ceiling** -- parsed, and the node layer above it only ever
+refused a size of **0**. So the one frame that nobody can cross-check could state a quantity the
+protocol does not admit, and a node would write it into an offers row and act on it.
+
+**WHAT IT IS WORTH, and it is not table space.** A size is what a fetcher paces, budgets and sizes
+itself against: §4's chunk index, the ranges it asks for, the flash it expects to need, the time it
+expects to spend. Matt's own framing of why the field matters at all -- *"say it has a corrupt size,
+then it causes a node to do some really weird download stuff"* -- is exactly this, and the
+amplification is the point: one bad frame is not one bad frame, it is a node committed to an object
+that cannot exist. §3 chose `u24` knowing the field *"has headroom it will never use"*; what was
+missing was anybody refusing the headroom.
+
+**FIXED IN `decode`, FOR SYMMETRY RATHER THAN BY ADDING A CHECK SOMEWHERE CONVENIENT.** A value this
+encoder refuses to WRITE is not a manifest, so it is not one when READ either -- and both ends now
+name the same constant, so a future ceiling moves them together. The alternative, screening it in
+`apply()`, would have left the library handing out a value the library itself calls impossible, and
+every other caller of `decode` to remember the check.
+
+**THE GENERAL LESSON, AND IT IS THE REUSABLE PART:** the test had to HAND-BUILD the frame, because
+our own encoder cannot produce the value under test. **The values worth rejecting on receipt are
+precisely the ones our own encoder cannot emit** -- so a decoder exercised only through its encoder
+can never find them, however thorough the round-trip. Every codec in this protocol has that blind
+spot and this is the first one looked at deliberately.
+
+Mutation: removing the ceiling from the condition fails three assertions -- *"and the decoder does
+not call it a manifest"*, *"so nothing off the air can state eight times the protocol's maximum"*,
+*"and no row is left describing an object that cannot exist"*. Host item
+`test_a_size_past_the_protocols_own_ceiling_is_not_a_manifest`.
+
+## I.43 One object offered in five packings cost five offer rows, because nothing ever chose between them -- **GAP CLOSED 2026-12-11**
+
+§3 makes `encoding` **one type and one compression per manifest**. That is the right answer on the
+wire -- xz and gzip of the same payload are *wholly different bytes over the air*, so they are two
+content-ids, two manifests and two signature streams -- and Matt settled what it implies at the far
+end: *"the gateway receives an ota and packs it in 5 different ways. it sends 5 manifests. the sensor
+receives one of them, identifies the ota is for it, and stores it. then it receives another, and
+identifies that it's the same filename, but the encodings differ: so it chooses to keep or remove
+one. There should only ever be a manifest for one file, but it is the case that multiple may be
+received and some will be discarded."*
+
+**IT LOOKED LIKE A SIZING PROBLEM AND IT WAS A MISSING CHOICE.** The arithmetic that surfaced it:
+one object in two encodings is four rows if signature streams are advertised too, against I.39's
+per-origin share of six of eight. The answer is not a bigger table -- it is that an endpoint has no
+business holding five descriptions of one file.
+
+**THE KEY IS (ORIGINATING STATION, NAME) AND NEVER THE NAME ALONE.** The file is the NAME: §3's own
+field, and the one an application already reads to decide what an object IS (I.40 -- there is no
+`kind`, by design). The packings are the ids. But §8 has no authenticity, so a rule keyed on the
+name alone would let anybody take the gateway's offer off a node **by guessing what it is called** --
+reopening, as a convenience, the door "nothing off the air may touch an offer of ours" was closed
+against. §4 puts the originator in the id's top twelve bits, so keying on both costs nothing.
+
+**A RELAY MUST NOT HAVE THIS TURNED ON, which is why the default is KEEP_ALL.** A relay's whole job
+is to hold descriptions it cannot itself decode, so an intermediary that discarded four of five
+packings would be deciding, on behalf of every sensor behind it, which one they are allowed to have.
+The node that chooses is the one that **pays** for the choice -- the endpoint spending the airtime --
+which is the same split §7 makes for the signature stream: mandatory to provide, optional to use.
+`CONTENT_OFFERS_DUP` (0x70, u16): `0` all, `1` smallest, `2` largest, `3` first heard, `4` last heard.
+
+**LARGEST IS NOT A JOKE SETTING.** The fewest bytes to UNPACK is a real thing to prefer: a plain
+image needs no inflate, no scratch and no second buffer. Which of airtime and heap a node is short
+of is a site question, which is why it is a row.
+
+**AN UNRECOGNISED RULE READS AS KEEP_ALL -- THE OPPOSITE OF WHAT I.39's FULL POLICY DOES.** For FULL
+the only destructive outcome is EVICTING, so the conservative answer to a value we cannot obey is
+REFUSE: keep what we have. Here **both** outcomes destroy something -- a row we hold, or an offer
+just made to us -- so conservative is the one that destroys neither, which is the feature being off.
+*Conservative means "change nothing", and only sometimes does that mean "say no to the newcomer".*
+
+**A ROW WITH ANYTHING INVESTED IN IT IS NOT DISPLACED, AND THAT IS A VETO RATHER THAN A PREFERENCE.**
+The rule exists to save airtime; giving up a row for an object this node has already spent airtime
+fetching would spend more to save less. Unlike FULL's two-pass protections this cannot deadlock what
+it guards -- no room is being made, so refusing to displace costs one row and never the ability to
+admit anything ever again. **When the loser cannot be dropped, BOTH are kept**: the pair degrades to
+KEEP_ALL and a later tick collapses it, once whatever was invested has been finished with. Refusing
+the arrival instead was one line shorter and loses the choice for good.
+
+**A CONSEQUENCE THAT FELL OUT, AND IT IS THE TIDY PART:** a displaced row never has bytes behind it,
+so displacement touches the store **not at all**. No delete to have been refused, nothing orphaned,
+and nothing for I.40's ordering rule to be careful about. `stat_displaced` is the only loss on the
+listing that cost nothing.
+
+**AND IT RUNS ABOVE BOTH CAPS**, which is I.40's ordering for I.40's reason: a redundant arrival
+refused *after* the cap block would have evicted an innocent row to make space for a statement this
+module then threw away. A displacement also makes room exactly where the arrival needs it -- the
+freed row belonged to the same originator -- so neither cap has to run after one, and a better
+packing is admitted where a new file would be crowded out.
+
+**THE TICK RECONCILES, for the same reason I.39's trim exists**: a rule that bit only on offers that
+have not arrived yet would read as having done nothing on the node whose five rows the operator was
+looking at when they set it. One pass collapses any number of packings of one file.
+
+**STILL OPEN, AND IT CHANGES WHAT THE SHARE BUYS:** it is not established whether **signature
+streams are themselves advertised** (consuming rows on every node that hears them) or only answered
+on request. If they are advertised, one object in two encodings is four rows and not two.
+
+Host items `test_one_file_in_several_packings_keeps_the_one_we_want` (eight numbered blocks: the
+default, both arrival orders, the key in both halves, the empty name, our own packings, the veto and
+its deferral, the three rules, and the reconcile) and
+`test_a_better_packing_gets_in_past_a_full_share`.
+
+## I.44 There was no way to remove an offer a node had been told about -- **GAP CLOSED 2026-12-11, two ways**
+
+An offer this node HEARD could only be got rid of by **waiting**: for its own expiry, the operator's
+age broom, an eviction, or (since I.43) a better packing. `revoke` destroys the bytes and is the
+advertiser's to use; `delete` takes the bytes and leaves the row. So the node holding a bad or
+unwanted offer from a neighbour had no answer at all -- and that is exactly the node an operator is
+standing in front of when they want one. Matt, 2026-12-11, naming both routes.
+
+### (a) `content-forget` -- the operator's route, 0x0A
+
+**THE THIRD WAY AN OFFER GOES, and the three differ only in what they take with them:**
+
+| | description | bytes | the fleet |
+|---|---|---|---|
+| `forget` | dropped | **KEPT** | told nothing |
+| `expire` | dropped | **KEPT** | told nothing (§13, on a clock) |
+| `revoke` | dropped | **DESTROYED** | announced (§3, ours only) |
+
+**IT IS EXACTLY WHAT AN EXPIRY DOES**, which is the reason to trust it rather than a fourth path:
+the row goes, our own sidecar goes with it -- or the next boot restores the very offer just dropped,
+which is the bug that once made an offer's life depend on whether anybody power-cycled the node --
+and the bytes are left alone. Wanting those gone too is a second command, because "what this node
+CARRIES" and "what it HOLDS" are two decisions.
+
+**NOTHING IS PUT ON THE AIR, and that is the whole difference from revoke.** A revocation is a
+statement ABOUT THE OBJECT and the fleet needs it. This is a statement about THIS NODE'S TABLE --
+"I am no longer carrying that description" -- which is nobody else's business, and which this node
+has no standing to make on the advertiser's behalf anyway. An operator who wants the fleet told is
+asking the advertiser for a revocation, not us.
+
+**NO STATION CHECK, DELIBERATELY.** §8's rule is about what a FRAME off the air may do to our rows;
+this is an operator at the node's own console saying what the node will carry, and a HEARD offer is
+the case it exists for -- the exact reverse of revoke, which is ours only. Nothing in it can reach
+another station's content, so there is nothing there for that rule to protect.
+
+**AND IT NEEDED NO CONSOLE CODE.** `iotdata_node_content_console()` answers false for every word
+that has a wire equivalent and falls through to the CONTROL vocabulary, so adding the word gave
+`cont forget <id>` on the console and `content-forget <id>` over MQTT in one place. Worth noting as
+the pattern that made this a small change rather than a five-file one.
+
+### (b) A manifest superseding itself -- the advertiser's route, at a distance
+
+**ONE MANIFEST PER CONTENT ID**, which the table gives structurally: every write goes through
+`_slot(t, in->id)`, so an id has one row or none and a second description REPLACES the first. That
+is what makes allowing self-supersession safe, and allowing it is what gives an advertiser a way to
+change a live offer -- the expiry included -- with no second mechanism: re-state it with a shorter
+one and it lapses; re-state it with 0 and it is revoked outright.
+
+**BUT WHAT MAY CHANGE IS WHAT THE OFFER SAYS, NOT WHAT THE BYTES ARE** (Matt: *"the content
+properties must remain the same ... it's the properties not strictly about the content itself"*):
+
+- `size`, `hash` -- what the bytes ARE. A disagreement is **not a correction**, it is a different
+  object under a **recycled id** (§4's allocation wraps after 4096), handled as §3 says by
+  destroying what we hold. **Refusing it would be the worse bug**: a node would sit on stale bytes
+  for ever and refuse every description of what actually replaced them.
+- `encoding` -- **HOW** they are packed, and fixed by the bytes just as firmly, because the hash is
+  of the ON-AIR object. The same bytes cannot be both xz and gzip, so a re-statement that keeps the
+  size and hash and changes the encoding **cannot be true** -- one label is wrong and nothing on the
+  air can say which (§8). **Refused** (`stat_contradicted`), with the row and the bytes both intact;
+  §3 already prescribes a second content id for a second encoding. *This is the check the rule
+  needed and did not have.*
+- the expiry, the name, the generation, and the **signature stream id** are the advertiser's to
+  re-state. That last is the only judgement call: the stream's CONTENTS are fixed by the content,
+  but which id carries them is an allocation choice, so republishing it elsewhere is saying
+  something true, and a fetcher holding the old id still holds valid bytes either way.
+
+**THE TWO DISAGREEMENTS HAVE OPPOSITE ANSWERS**, which is the part that would be easy to get
+backwards -- a different size must DESTROY, a different encoding must REFUSE -- and the test asserts
+both so that swapping them fails.
+
+**ONE GAP NAMED AND NOT FILLED:** the wire has no "expire now that keeps the bytes". `expiry_m = 0`
+is REVOKED and destroys them, so one minute is the shortest an advertiser can say while leaving what
+we fetched alone. Whether that wants a sentinel is a protocol question, not a bug.
+
+**Mutations (4 of 5 caught; the fifth taught something).** Removing the encoding comparison fails
+*"the same bytes relabelled is refused"*; inverting the guard so it swallows a recycled id fails 38
+assertions across five suites; the guard's `!in->local` term **changed nothing** -- `author()` CLEARS
+a local slot before applying, so `was_row` is already NULL on the authoring path and the operator's
+freedom to re-label comes from that clear, not from the term. Kept as belt-and-braces, with the real
+mechanism now written down. Same finding, same day, as the `local` guard in `_dup_same` (I.43): **a
+mutation nothing catches means either a missing test or an overstated claim, and twice it was the
+claim.**
+
+Host items `test_an_operator_forgets_an_offer_and_keeps_the_bytes` and
+`test_a_manifest_supersedes_itself_without_restating_the_bytes`; bench item
+`node.content_manifest_revoke_and_destroy/forget_drops_the_offer_and_keeps_the_bytes`.
+
+## I.45 The transfer timings were build constants, and the re-ask decision belonged to the application -- **FIRST SLICE OF THE TRANSFER POLICY, 2026-12-11**
+
+Rung-ng-1 of Matt's transfer ladder: *"test and exercise the transfer policy (and implement it if it
+isn't) so we're confident that part works -- we have already tested the manifest policy."*
+
+**TWO THINGS WERE WRONG AND ONLY ONE WAS OBVIOUS.**
+
+The obvious one: `REASK_S` 25, `ROUNDTRIP_S` 20 and `STALL_S` 90 were build constants, which is the
+shape the OFFERS caps were in until I.39 and fails the same way -- the node that needs them changed
+is the one in the field that cannot be reflashed, and the right values depend on the SITE. A bench
+carrying four nodes' traffic answers in twenty seconds where a quiet link answers in two.
+
+The one worth finding: **the re-ask DECISION was the relay's.** `relay_content_transfer_tick`
+compared `quiet_ms()` against `RELAY_CONTENT_REASK_S`, a local alias for the module constant. The
+module owned the three numbers and the application owned the comparison -- so the second application
+to fetch would have had to know that the comparison existed, that it was its own to make, and which
+of three numbers to make it with; and a policy row changed at runtime would have reached the module
+while the deciding happened out in the app. Nothing noticed because the relay was the only node that
+could fetch at all. `iotdata_node_content_transfer_due()` is that predicate now. **That is what makes
+the policy "in the node platform so each user gets it built-in" rather than advice each app
+reimplements** -- and the application keeps the ACT, building the frame and spending the airtime,
+because only it knows what window is open.
+
+**THE I.37 INEQUALITY NOW HOLDS AGAINST OPERATOR INPUT AND NOT ONLY AGAINST THE BUILD.** The
+`_Static_assert` -- a quiet tolerance that admits two re-asks AND the round trip each one needs --
+says nothing about a config row, and the failure it exists for is exactly what three rows can
+reproduce: at a re-ask of 25s against a store that gives up at 30s, the retry fires five seconds
+before the insert is abandoned and can never be answered in time. The symptom is four healthy
+counters and no object (`asked=2 skipped=0 stale=0 broken=0`). So the seam clamps.
+
+**AND IT IS `stall_s` THAT GIVES WAY, NEVER THE OTHER TWO.** Both would restore the inequality, so
+the choice is which instruction to honour. An operator who sets a long re-ask period is asking to
+spend LESS AIRTIME; shortening it to fit would spend more than they asked for, silently, on a shared
+medium. Raising the quiet tolerance costs only PATIENCE, and keeps the retry path alive, which is the
+whole point of the inequality. Counted as `stat_widened`, so a figure that was widened is visible
+rather than quietly obeyed.
+
+**A BAD CONFIG DEFAULT IS A BUILD FAILURE, which is the one case the clamp must not cover.** The seam
+corrects what an operator types -- containing a mistake. A shipped DEFAULT that violated the
+inequality would be corrected on every node at startup instead, hiding the mistake fleet-wide, so the
+config defaults are `_Static_assert`ed against it too.
+
+**0 MEANS "THE BUILD'S VALUE", PER FIELD -- the opposite convention from `OFFERS_MAX`**, where 0 is a
+real and restrictive answer. The difference is whether 0 is a thing an operator could want: a re-ask
+period of zero re-asks every tick, a round trip of zero claims an answer is instant, a tolerance of
+zero abandons a transfer before it starts. None has a useful zero, so the value is free to mean "I am
+not stating this one" -- which is also what an application that never mentions the policy gets, so
+adding all of this changed no behaviour anywhere until a row was set.
+
+**THE POLICY OUTLIVES A TRANSFER**, carried across `begin()`'s wipe exactly as the offers table
+carries `advertised_ms` across a re-description. It is the NODE's and not the job's: `begin()` needs
+`stall_s` before there is a transfer to hang it on, this module keeps no statics, and when the policy
+becomes settable per transfer -- including on a running one, which the 2026-12-10 design calls for --
+this is already where it has to live.
+
+Rows `CONTENT_TRANSFER_REASK_S` 0x71, `_ROUNDTRIP_S` 0x72, `_STALL_S` 0x73.
+
+### What this slice deliberately does NOT carry
+
+The policy agreed 2026-12-10 is five fields in 60 bits. The other two are the ones with real
+mechanism: `rate_chunks_per_hour`:16 and `burst_hours`:4 (a token bucket -- the budget a solar sensor
+is protected by, and the headline purpose of the whole policy), and `deadline_hours`:12 /
+`stall_hours`:12 (the outer bounds on a WHOLE transfer, as against the three second-scale numbers
+here, which bound one exchange).
+
+**AND THE REASON THEY ARE NOT HERE IS A CLOCK, not appetite.** Hour-scale bounds have to run on
+`sched_clock_ms` -- RTC-held, fed the deep-sleep span by `iotdata_node_schedule_elapsed()` -- because
+`hw_time_ms()` reads esp_timer and **restarts at zero on every wake**. On the sleepy node these
+bounds exist to protect, a deadline measured on the tick count this module is currently handed would
+be wrong by the whole of the sleep. Building them on the wrong clock would be building something
+subtly wrong, so they wait for the slice that brings the right clock in.
+
+Host item `test_the_transfer_policy_is_configurable_and_cannot_break_the_retry` (six blocks: the
+build default, 0-per-field, the clamp and which field yields, a policy already satisfying it, the
+`due()` predicate at the configured period, and the policy surviving a transfer).
+
+## I.46 Loss could be waited for but not CAUSED, so no recovery path had ever been tested on purpose -- **`diag drop`, 2026-12-11**
+
+Rung-ng-2 needed an instrument before it could need a test. Matt: *"we should probably simulate or
+force some loss ... something like diag drop with some parameters that allow us to forcibly drop a
+packet based on its content."*
+
+**WHAT WAS WRONG WITH WAITING.** The bench loses around 8% of frames, which is plenty to make a
+suite flaky and nowhere near enough to make one deliberate: a test that wants the SECOND of four
+answer frames lost cannot get there by trying until it happens. And the deeper problem is not
+slowness. **A suite that waits for natural loss and then passes has proved nothing about recovery --
+it has proved that no loss occurred**, and the two are indistinguishable from the outside. Every
+green transfer run to date was either a run where nothing was lost, or a run where something was and
+nobody asserted that the recovery had happened rather than been unnecessary.
+
+**SO THE LOSS IS CAUSED, AIMED, AND COUNTED.** The counting is not bookkeeping: `dropped` beside
+`seen` on every rule is what separates "the transfer survived loss" from "there was no loss", and
+without it each item in test_35 would silently become a second copy of test_30 wearing a different
+name. This is P.11 -- validate the instrument against a known input -- in the form it is most likely
+to take on this system.
+
+### What it drops, which is less than its name says
+
+**A CONTENT TLV'S VALUE, NOT A FRAME.** The hook sits where `iotdata_content_header_decode()` has
+already handed the application the sub-kind, the attempt tag and the content id, so a rule is aimed
+in protocol terms with no byte offsets and no second copy of the decoder. A real lost frame takes
+everything in it; this takes the content conversation and leaves the rest of the frame alone.
+
+For the transfer suites the difference is nil, because a CHUNKS answer is a content-only frame. For a
+piggybacked RANGES ask it is the MORE precise instrument, separating the loss of the ask from the
+loss of the cycle frame carrying it. Where the difference would matter is a test about the frame
+layer, and such a test should not use this.
+
+### The aim, and why a chunk and not a frame
+
+`diag drop <rx|tx|txrx> <manifest|ranges|chunks|inventory|any> [<id>] [chunk <n>] [first|nth|every <n>]`
+
+**`chunk <n>` IS THE ONE THAT MAKES A TEST SAY WHAT IT MEANS.** Matt's goal was *"to test that a
+specific chunk did not get received and there was a certain type of recovery"*, and that cannot be
+written as "drop the 2nd frame": which chunks ride in which frame depends on the window the holder
+had and on how much room was left after the header, so the same rule would describe a different
+scenario on a different run. The rule matches when a value's runs (or an ask's ranges) COVER chunk n,
+which is stable across both. A manifest names no chunks, so a chunk-aimed rule never takes one --
+correct rather than a gap, since such a rule is asking about the byte conversation.
+
+**`nth n` IS THE ONE THAT MATTERS MOST**, because losing the second frame of a burst is what exposes
+**loss amplification**: assembly is sequential, so frames three and four then arrive perfectly and
+are discarded for not landing on the high-water mark. One lost frame costs the rest of its burst,
+which makes a bigger burst RISKIER and not merely slower -- a claim about the design, not the radio,
+and the strongest argument for the sparse receive that does not exist yet.
+
+**AND `tx` LOSES OUR OWN ASK**, a genuinely different mode: when an answer is lost the holder at
+least knows a question was asked, but a lost ask means no answer is ever coming and recovery rests
+entirely on the quiet clock noticing. The counters make it look like the holder ignored us. Nothing
+had tested that.
+
+### RAM only, and gone on restart
+
+Matt's call, and a safety property rather than a simplification: **a node left silently discarding
+content after a suite was killed by an outer timeout is exactly the P.16 poisoning that has cost
+whole runs**, and this is the one state a reboot must not preserve. The suite clears the rules in
+setup as well as teardown, so a run poisoned by the previous one heals itself instead of spreading
+it.
+
+Unrecognised input is refused rather than interpreted: a count of zero would be a rule that cannot
+fire (`first 0` is nothing, `nth 0` is no frame, `every 0` is a division), and `any` must be TYPED
+because the widest rule there is should not be what a half-finished command arms.
+
+Host suite `test_node_drop.c` (8 sections) and bench suite `node.content_transfer_loss` (4 items).
+The hooks are the relay's, both ways; the **gateway** serves chunks and is not hooked, so "a holder
+that stops mid-answer" is not yet reachable -- a separate small piece of work when a test needs it.
+
+### The suite's own bug, which is the one worth recording
+
+The first CHUNKS fixture returned `iotdata_content_chunks_run_put()`'s result as the value's length.
+That call returns **the run's own size, not the total**, so every fixture was four bytes short, the
+walk fell off the end, and **nothing matched at all**. The symptom: every positive case failed and
+every negative case PASSED. A suite with fewer positive cases would have gone green, and a lossiness
+sweep would then have been built on a matcher that never fires. The fixture now validates itself with
+`iotdata_content_chunks_valid()` before returning, so a broken one fails loudly everywhere instead
+of quietly in half the cases.
+
+## I.47 A replayed OLD advert destroys current bytes, and the generation cannot stop it -- **OPEN, raised 2026-12-11**
+
+Matt, recalling the generation's purpose: *"isn't this also the purpose of the generation bits: to
+clearly mark that a manifest is a new generation. this prevents older ones from 'coming back' to
+haunt a newer one."* **That is not the recorded decision, and the hazard it describes is real.**
+
+**WHAT THE GENERATION IS FOR.** NOTES_CONTENT §"The MANIFEST tag is a generation": without it the
+periodic re-origination §3 requires *"cannot work at all"* -- a re-advert is byte-identical to the
+one before, downstream identity is the hash of the whole frame, and the re-origination interval is
+necessarily SHORTER than the broadcast slot expiry, so every refresh lands inside the dedup lifetime
+by construction and is thrown by every relay that remembers it. The generation is a **wire
+discriminator**, the same role the transfer's attempt tag plays. Its one secondary use, per the same
+section, is *"a cheap way to tell a refresh from a changed offer without comparing size and hash"* --
+adjacent to ordering, far weaker than it.
+
+**AND THE CODE AGREES WITH THE SPEC**: there is no generation comparison anywhere in production code,
+only test assertions against literals. I.44b and NOTES_ISSUES both list the generation among the
+fields that are **the advertiser's to re-state** -- explicitly NOT validated by a recipient.
+
+### The hazard
+
+A long-retained or replayed advert for the same id carries the OLD hash. I.44b reads *same id,
+different hash* as a recycled id, which means **destroy what we hold and re-fetch**. So a stale frame
+arriving late does not merely get ignored -- it costs a node its bytes and a whole transfer. Not an
+authenticity hole (§8 has none by design, and a lying advertiser reaches the same outcome with no
+replay at all) but real churn, and the one thing a monotonic marker would prevent.
+
+### Why the obvious fix does not work
+
+1. **Four bits that wrap.** Sixteen is "ample when generations are days apart" for DISTINCTNESS; for
+   ordering, wraparound means two generations cannot be compared without extra state, and sixteen is
+   small enough to come round in earnest.
+2. **The re-author resets it to zero.** Measured 2026-12-11: when the bytes under an id change, the
+   local offer is withdrawn and a fresh one authored from the new bytes at **generation 0**. Under
+   any ordering rule that legitimately-newer offer looks OLDER than a remembered generation 2, so
+   ordering would not merely be unimplemented -- **it would break the self-heal that exists today.**
+3. **It would contradict a settled rule.** The generation being the advertiser's to re-state is what
+   lets an advertiser correct a description at all; a recipient that enforced ordering on it would be
+   refusing corrections.
+
+### What would actually address it
+
+Not the generation. The candidates are an advertiser-scoped monotonic that does NOT reset (which the
+re-author would have to carry across a withdraw, and which needs more than four bits), or leaving it
+alone on the grounds that the churn is bounded -- the corrected description supersedes the replayed
+one on its next origination, so the cost is one wasted transfer and not a stuck node.
+
+**Not decided. Nothing should be built here without Matt choosing**, because option two is defensible
+and option one spends wire bits on a failure whose real-world frequency nobody has measured.
+
+## I.48 A revocation arriving mid-transfer took the offer, left the bytes, and counted itself a success -- **FIXED 2026-12-11**
+
+rung-ng-2's first real find, and the one cross-feature interaction nothing tested: revocation was
+proved against a node that HOLDS an object (test_a_replaced_offer_destroys_what_was_pulled, and bench
+test_22), and a node MID-TRANSFER is a different state -- an insert OPEN, bytes in a scratch under no
+id, and a transfer holding its own copy of the promised size and hash. Three pieces of state where
+the revoke path knew about one.
+
+**WHAT HAPPENED.** `iotdata_node_content_delete()` refuses while a writer is open --
+`if (c->rx.active && c->rx.id == id) return ERR_STATE;` -- which is right on its own terms: bytes
+being written must not be destroyed under the writer. **The revoke path discarded that refusal**
+(`(void)iotdata_node_content_delete(...)`), dropped the row anyway, and incremented `stat_revoked`.
+So one frame produced: the offer gone, **the revoked object's partial bytes still on disk**, the
+store's single insert slot held until the insert timed out on its own, and a counter saying all of it
+had worked. §3 defines a revocation as stopping the offer AND destroying the bytes; this managed the
+first while reporting both.
+
+**WHY REFUSING WAS NOT THE ANSWER**, which is what makes this different from the supersede path forty
+lines below -- that one checks the same return, counts `stat_busy++` and declines the whole statement,
+with a comment reading *"A description we cannot make true is not recorded: refuse, and let §3's
+re-statement bring it back when the transfer has finished."* Correct there, because a supersession is
+re-stated by the advertiser's cadence and comes round again. **A destroy order may never be
+repeated**, so it has to take effect on the one frame that carries it.
+
+**THE FIX IS AN ABORT, NOT A TEARDOWN.** The revoke now abandons an insert open for the id it is
+revoking, so the store's ordinary teardown destroys the scratch and frees the slot at the NEXT TICK
+-- seconds, against the stall tolerance it used to wait. Tearing the insert down from inside the
+manifest module would mean reaching into the insert lifecycle, and that state machine has one owner.
+
+**AND THE COUNTER NOW ASKS THE STORE RATHER THAN THE CALL**: `stat_revoked` is incremented when the
+id holds nothing, `stat_busy` when it still does. The partial bytes live in a scratch under no id, so
+there was never anything held under the id to fail to delete, and the honest answer is that the
+revocation succeeded. **Exactly I.34's lesson** -- an advertisement the radio refused was counted as
+an origination -- and the same remedy: a counter must not claim what did not happen.
+
+### Severity, stated precisely because the first draft of it was wrong
+
+The first reading looked like a one-frame denial of service: §8 lets anybody revoke, the store has
+ONE insert slot, so a stranded slot would stop a node fetching for ever. **It would not** -- the
+insert carries its own timeout, so the cost was bounded at one stall tolerance of not fetching, plus
+partial bytes of a revoked object surviving that long. Worth fixing, not an emergency. The claim was
+corrected before it left the bench, which is the only reason it is written down this way.
+
+Host item `test_a_revoke_lands_while_the_bytes_are_still_coming` in test_node_content_lifecycle.c,
+mutation-proved (removing the abort fails it in 5 places). **Host and not bench by choice**: landing a
+revocation inside a live transfer's window needs timing a bench cannot hold still, while the host bus
+makes the state exact. test_22 already covers revoke-over-air for a completed holding.

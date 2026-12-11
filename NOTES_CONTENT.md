@@ -307,6 +307,17 @@ The **final chunk of an object is short** whenever the size is not a multiple of
 range containing it. The receiver clamps both from the manifest's total size; the wire has no
 special case for either.
 
+**SETTLED 2026-12-10, because that sentence reads two ways and a codec must pick one: the SENDER
+PADS the short final chunk out to 32 bytes with zeros, and the receiver clamps its writes from the
+size the manifest stated.** Matt's reason, and the better one: a chunk is always a regular size and
+the manifest states the real one anyway, so padding keeps a CHUNKS frame **anonymously
+interoperable** -- a relay can parse and forward one for an object whose manifest it has never seen,
+which is the premise of a cache that answers promiscuously (§10). Two supporting reasons: a short
+tail would make TRUNCATED and FINAL indistinguishable, and writing a partially-parsed frame into a
+store is the one thing a receiver must never do; and it costs at most 31 bytes ONCE PER OBJECT,
+against a frame table that already assumed a uniform 7 x 32. The padding is zeros specifically so
+that two holders answering the same request build identical bytes.
+
 ## 5. The wire formats, and why the tag exists
 
 All three sub-kinds share **one 32-bit header**, so a decoder reads four bytes and switches on a
@@ -355,8 +366,13 @@ because the response echoes the ranges it actually served.
 | frame | overhead | data | total of 240 |
 |---|---|---|---|
 | CHUNKS, one run | 7 | 224 (7 chunks) | 238 |
-| CHUNKS, two runs | 10 | 192 (6 chunks) | 202 |
+| CHUNKS, two runs | 10 | 192 (6 chunks) | 209 |
 | RANGES, 4 ranges | 17 | -- | 24 |
+
+`overhead` is the CONTENT value's own -- the 32-bit header plus one descriptor per run, plus
+RANGES' maxframes byte -- and `total` adds the 7 bytes of frame and TLV header that every row
+carries, which is why a 231-byte value is a 238-byte frame. (The second row read 202 until
+2026-12-10, having been totalled without that 7; the codec's unit test now asserts all three.)
 
 Note what the second row says: **a fragmented answer carries a whole chunk less than a contiguous
 one**, which is a standing incentive for a responder to prefer long runs and for a requester to ask
@@ -650,6 +666,53 @@ proof the station is our neighbour, and without the exemption the sequence above
 answer away one cycle before the window opens. A request arriving wrapped in a mesh FORWARD proves
 nothing -- its sender is not our neighbour -- and is left to the ordinary rules; the answer still
 floods, and whoever is that station's witness delivers it.
+
+### What asking actually looked like when it was built (2026-12-10)
+
+Two things this section states as general turned out to be about a SENSOR specifically, and the
+distinction only became visible with a relay as the first requester.
+
+**"A request is not a frame of its own" is a POWER argument, not a protocol rule.** The reason given
+above is that piggybacking costs no extra transmission and no extra wake -- both of which are a
+duty-cycled node's concerns. A relay is mains-powered and always on: it has no wake to avoid and no
+cycle to wait for, and an 8-byte request frame costs it nothing worth saving. So the relay sends its
+request STANDALONE, under its own advancing sequence, and that is correct rather than a shortcut.
+A SENSOR is the node that must piggyback, and nothing above should be read as binding on a station
+that was transmitting anyway.
+
+**That exposed a missing primitive rather than a missing rule.** Every uplink the relay's node layer
+could send was a REPORT, built from a subject by `iotdata_node_build()`. A request is not a report
+-- nothing is being reported -- so it arrives with its value already in hand and no builder to
+dispatch to. Hence `node_send_up()`, the counterpart of the down path's originate, which had no
+equivalent because until now nothing needed one.
+
+**`maxframes` IS HONOURED (2026-12-10, the same day the loop was proven).** It was deferred for an
+afternoon and then built, because what it saves is not airtime -- the same frames fly either way --
+but ROUND TRIPS, and on a duty-cycled node a round trip costs a WAKE CYCLE. At one frame per
+request a 512 KiB image is ~2340 round trips; the field was always there to fix that.
+
+Three things the implementation settled that this section did not say:
+
+**THE RESPONDER STAYS STATELESS, by replaying.** §10 forbids a holder any per-requester memory, so
+it cannot recall where the previous frame stopped. The caller passes back how many chunks it has
+already served and the responder re-walks the ranges and discards that many. Deterministic in
+(ranges, what is held), so the replay is exact; the cost is re-reading a few descriptors.
+
+**THE RESUME POINT COUNTS WHAT WAS SERVED, NOT WHAT WAS ASKED FOR.** A range reaching past the end
+of the object is clipped by §5, so the served sequence is shorter than the requested one -- and
+resuming by the request's own counts lands in the wrong place for any clipped range, which is
+exactly the partial holder a cache exists to be.
+
+**A BURST CHANGES WHEN TO RE-ASK, not just how much arrives.** A re-ask bumps the attempt tag and so
+invalidates every frame of a burst still in flight. A requester pacing on time-since-ask therefore
+interrupts the answer it is waiting for as soon as the answer takes longer than the interval -- which
+with a multi-frame burst draining on the holder's own tick is the normal case. Pace on SILENCE
+instead: time since the later of the last ask and the last byte that landed.
+
+**AND THE CEILING IS A BUDGET.** A burst is written strictly sequentially, so one frame lost in a
+burst of n wastes the rest of it: large bursts amplify loss into wasted airtime rather than into
+errors. The requester asks for the missing runs on the next exchange -- RANGES can name them exactly
+-- so the cost is one extra round trip, not correctness. The relay asks for four.
 
 ## 11. Airtime, which disciplines all of the above
 
