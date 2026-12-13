@@ -3541,9 +3541,50 @@ Unrecognised input is refused rather than interpreted: a count of zero would be 
 fire (`first 0` is nothing, `nth 0` is no frame, `every 0` is a division), and `any` must be TYPED
 because the widest rule there is should not be what a half-finished command arms.
 
-Host suite `test_node_drop.c` (8 sections) and bench suite `node.content_transfer_loss` (4 items).
-The hooks are the relay's, both ways; the **gateway** serves chunks and is not hooked, so "a holder
-that stops mid-answer" is not yet reachable -- a separate small piece of work when a test needs it.
+Host suite `test_node_drop.c` and bench suite `node.content_transfer_loss`.
+
+### The gateway's half, 2026-12-12 -- and what a second door cost
+
+The hooks were the relay's, both ways. **The gateway serves every byte on this bench**, so half of
+each failure mode was unreachable: an answer never sent, a burst that stops in the middle, an
+advertisement that never goes out, a request never heard. A requester can only lose an answer it
+RECEIVED -- which looks identical to the requester and nothing like it to the holder, whose own
+`served` accounting then claims frames it never put on the air. Matt: *"i would add the gateway drop
+hook first .. we added it elsewhere, so make it consistent and have it unit/system tested."*
+
+**FOUR HOOKS, NOT ONE.** `gateway_content_on_tlv` (an offer heard), `gateway_content_request` twice
+-- the ask on the way in, and each answer frame on the way out -- and `gateway_content_originate`
+(our own advertisement). The answer hook `break`s rather than `continue`s: chunks assemble on a
+high-water mark, so a frame served after a dropped one would be discarded by the requester anyway.
+Stopping is both the honest simulation of a holder whose radio died and the cheaper one.
+
+**THE DOOR IS MQTT AND NOT A CONSOLE, which is a fact about the gateway.** Its console is STDIN
+(`d_console_linux.h`); under a service manager nobody is typing at it and `console_line_read` never
+has a byte. So `diag-drop` is a gateway-local control command beside `survey` and `trace`, carrying
+the operator's WORDS as a list (or a string, for a person with `mosquitto_pub`). It is not addressed
+to a station and never becomes a DOWN frame, which the gateway's own suite asserts: a drop rule is
+state inside one process, and a staged frame here would mean the fleet had been sent a command
+nobody can execute.
+
+**AND THE VOCABULARY HAD TO MOVE DOWN, which is the part worth recording.** The parse lived in
+`iotdata_node_console_diagnostics.h`, which was right while exactly one kind of node could be armed.
+Two doors is the moment that stops being right: the alternative was a second parser on the gateway's
+control channel, and a second parser is not a copy of a parser -- it is a copy that DRIFTS, so `nth`
+means one thing at a relay's console and another over MQTT, and the suite that tells them apart is
+the one nobody writes. The grammar is now `iotdata_node_drop_command(argc, argv, say)` in the module
+itself, taking an emitter rather than returning text because the caller owns the medium; the console
+is `argv + 2` and one line, and the gateway splits JSON and hands the words over. **It also unpicked
+an accident**: the verb was guarded on `IOTDATA_NODE_DIAGNOSTICS`, so a build with the RECORDER
+compiled out had the module, the hooks, and no way to arm anything. It never needed the recorder --
+it was living in its file.
+
+Covered three ways, because the three claims are different: `test_node_drop.c` holds the GRAMMAR
+(every selector, every refusal, the table filling, and each rule DRIVEN afterwards so that a parse
+which reports one rule and arms another cannot pass); `test_node_diagnostics.c` holds the console
+DOOR and the include order the verb depends on; the gateway's own suite holds the JSON door and the
+no-frame-staged property. On the bench, `node.diagnostics` arms the longest rule the grammar has at
+BOTH doors and reads it back -- the instrument's acceptance check, before any suite trusts it -- and
+`node.content_transfer_loss` gained the two holder-side scenarios.
 
 ### The suite's own bug, which is the one worth recording
 
@@ -3652,3 +3693,962 @@ Host item `test_a_revoke_lands_while_the_bytes_are_still_coming` in test_node_co
 mutation-proved (removing the abort fails it in 5 places). **Host and not bench by choice**: landing a
 revocation inside a live transfer's window needs timing a bench cannot hold still, while the host bus
 makes the state exact. test_22 already covers revoke-over-air for a completed holding.
+
+## I.49 The console's argv was SHORTER than the longest command it had to carry, and the parser guessed at what was left -- **FIXED 2026-12-12**
+
+Found on the bench by the first item that typed the longest command this grammar has -- the two-door
+acceptance check added for `diag drop` (I.46). The gateway's MQTT door read the rule perfectly; the
+relay's console door armed a **different rule** and reported it `ARMED`.
+
+**THREE FAULTS IN A ROW, AND ONLY THE FIRST IS A LIMIT.**
+
+1. `IOTDATA_NODE_CONSOLE_ARGC_MAX` was **8**. `diag drop txrx ranges ABCDEF chunk 7 every 3` is
+   **nine** words. The tokeniser's loop condition was `argc < ARGC_MAX`, so the ninth word was
+   dropped and nothing was said.
+2. The drop parser's optional tail is order-free, so an unrecognised word falls through to "this is
+   the content id". `every`, now orphaned from its count, took that branch.
+3. **`strtoul("every", NULL, 16)` is 0xE** -- every character of the word is a hex digit -- and
+   `strtoul` reports success for the part it could use. So the id became `0x00000E`, the selector
+   stayed at its default `first 1`, and the node armed a rule aimed at an object nobody named.
+
+The result was a healthy-looking node, an `ARMED` confirmation, and a rule that tested a different
+scenario from the one written down. **No step of that chain fails; the command simply becomes a
+different command.** And the words a grammar puts last are its OPTIONAL ones, which is precisely
+where the parts most likely to be wrong live.
+
+### What was wrong with the limit, which is not that it was 8
+
+`first`, `chunk` and `nth` would have become `0xF`, `0xC` and `0`: wrong in a different way each
+time, and never loudly. So the fix is not a bigger number -- it is two rules:
+
+**A CONSOLE MAY REFUSE; IT MAY NOT QUIETLY REWRITE.** A line with more words than argv can hold is
+now refused whole, naming the limit, and no handler is reached. The overlong LINE path had obeyed
+that rule since it was written (swallowed to its newline and said out loud); the word count did not.
+`ARGC_MAX` is 12 now, with a comment saying which command set the bound and that whoever adds a
+longer one must move it -- four more pointers is thirty-two bytes on a node with a quarter of a
+megabyte free, against an afternoon lost to a console that cannot accept its own grammar.
+
+**A PARSER MAY NOT GUESS.** A bare word is a content id only if it is WHOLLY a hex number within
+§4's 24 bits; a word that takes a number and has none is a refusal. Both say which word was the
+problem and arm nothing.
+
+### The enabler, which is the part worth carrying forward
+
+`test_node_console.c` had an assertion group pinning the truncation, in these words: *"ARGC_MAX
+ARGUMENTS, AND THE REST ARE SILENTLY LOST. Worth pinning rather than fixing: the cap is what keeps
+argv on the stack, and no verb here takes eight arguments. But a caller that ever does will find
+them missing with nothing said, so it is written down."*
+
+Every clause of that was true and the conclusion was wrong. **A test that records current behaviour
+is indistinguishable from one that requires correct behaviour** -- so when a verb taking eight
+arguments did arrive, the suite went green on the defect and the comment's own warning sat two lines
+above it. The group now tests the refusal and keeps the original text, so the reversal is on the
+record rather than tidied away.
+
+### Why the gateway door was right and the console wrong
+
+They disagreed about their inputs. The gateway splits into twelve words, the console into eight, and
+nothing made the two agree -- which is the second half of the same lesson: **two tests, or two
+doors, do not agree about an input unless something makes them.** The test harness in
+`test_node_diagnostics.c` had the identical limit (eight) and was raised in the same pass; see
+friction.md P.34, which was written about the harness an hour before the product turned out to have
+it too.
+
+Fixed in `iotdata_node_console.h` (refusal + width) and `iotdata_node_drop.h` (strict words), with
+regression sections in `test_node_console.c` (`too_many_words`, and the corrected boundary group)
+and `test_node_drop.c` (`a_word_that_cannot_be_read_is_never_guessed_at`, nine cases). Both
+mutation-proved: removing the refusal fails 4 assertions, removing the id check fails 4.
+
+### And the guard is only reachable in the right ORDER -- 2026-12-12
+
+I.37's clamp lives in `iotdata_node_content_transfer_policy_set()`: it widens `stall_s` to
+`2*reask + roundtrip` and counts `stat_widened`, so no policy can reproduce the original defect.
+That is sound, and it is also **not consulted by an insert that has already started.**
+
+`begin()` hands `stall_s` to `insert_begin` -- the quiet tolerance is the STORE's patience with the
+assembly, and the store has to be told it when the assembly opens. So an application that calls
+`policy_set` AFTER `begin` gets the re-ask it asked for and the store's DEFAULT patience, with no
+warning and a healthy-looking `stat_widened` recording a widening that reached nothing.
+
+The sensor template did exactly that on the day it learned to fetch, and the symptom was I.37
+inverted: a 90s re-ask against a 30s insert timeout, so the store abandoned an assembly that was
+making perfect progress -- `asked 1, served 2, chunks 12, skipped 0, stale 0`, twelve chunks of
+thirty-two and not a single one rejected -- a full minute before the transfer was due to ask again.
+FOUR HEALTHY COUNTERS AND NO OBJECT, which is the same signature the original defect left, from the
+opposite cause.
+
+The struct's own note already said what was needed ("begin() needs stall_s before there is a
+transfer to hang it on"), which is why this is recorded here rather than treated as a surprise: the
+fix is to set the policy first, and the reason to write it down is that the guard's existence makes
+the mistake LESS visible rather than more.
+
+## I.50 The offers table was RAM, so a sleeping node forgot every offer about once a minute -- FIXED 2026-12-12
+
+An offer a node has merely HEARD is the thing a fetch names. It lived in plain RAM, in a table
+nothing ever wrote down -- and a sensor deep-sleeps, which reboots the chip. So a field sensor
+forgot everything it had been told about on every cycle, and could never be told to fetch anything:
+by the time a command arrived, the description it named was gone.
+
+THE BENCH COULD NOT HAVE FOUND THIS. `NO_SLEEP_DEEP ?=` defaults to empty -- deep sleep is ON by
+default -- and the bench deploys with `-DNO_SLEEP_DEEP=1`. The suites were not failing to test a
+sleeping sensor; they were configured so that no sensor slept. A whole class of fault is invisible
+to a bench that disables the thing that causes it.
+
+AND A SECOND GAP UNDERNEATH IT: `iotdata_node_content_manifests_restore()` -- the sidecar restore,
+fully built and heavily unit-tested -- was called by NO application. Only the unit tests, which
+called it themselves and so always passed. On every class, no offer survived a restart at all.
+
+WHY NOT THE SIDECAR. A sidecar sits beside the bytes, and a heard offer usually has no bytes yet:
+hearing is what comes before fetching. The sidecar cannot structurally hold the case that matters,
+which is why this is node state (`iotdata_node_state.h`) and not more sidecar.
+
+WHAT IS STORED, AND THE CLOCK. The description as the MANIFEST TLV value the packer already builds
+(one encoder for the air, the sidecar and this, so a stored row and an advertised one cannot
+drift), plus `local` and `told`, which are ours and are not on the wire -- `local` because only a
+local row may be advertised, and restoring an authored offer as a heard one would silence an
+advertiser for ever.
+
+NOT THE TICK STAMPS. `hw_time_ms()` reads esp_timer and restarts at zero on every wake, so a stored
+tick is worse than useless: it reads as an instant in a different clock. Each row therefore carries
+a stamp on `sched_clock_ms` -- RTC-held, monotonic, fed the deep-sleep span -- and the restore has
+three cases: a usable stamp gives an EXACT age across a sleep; a stamp in the FUTURE means the RTC
+was lost (the power went out) and the row is re-anchored to now and lives its stated expiry again;
+no stamp means the owner never fed a clock in, treated the same way. Conservative in the one
+direction that cannot lose data -- an offer kept slightly too long can still be fetched or swept,
+where one expired early is simply gone.
+
+A STAMP AND NOT AN AGE, which is the part that would have failed quietly. The image is packed when
+the table CHANGES, so a stored age would be the age the row had when last written -- for ever. An
+offer in a quiet node would never grow old.
+
+PER CLASS, MATCHED TO HOW EACH WRITES. A sensor packs immediately before its write-through flush and
+touches nothing, because that flush is unconditional every cycle and the only risk is a stale image.
+A relay and a gateway use `persist_sync()` + `touch()`, because their state is written on a deferred
+tick and touching every tick would rewrite flash every minute for a table that moves a few times a
+week.
+
+TWO ORDERING TRAPS, both silent. The state store forbids registering a block after its one-shot
+load, and on both the sensor and the gateway the content store is set up on the wrong side of that
+load -- so the registration had to be split out and hoisted, as the relay already did for its OTA
+record. A block that misses the load keeps its defaults and forgets everything: the very bug this
+fixes, reintroduced by ordering.
+
+Proven on hardware 2026-12-12: an offer was heard, the advertiser was then told to FORGET it so
+nothing could re-tell it, the sensor was reset, and it still answered for the offer over the air --
+with `expiry_mins` 10077 rather than 10080, so the three minutes that had passed were carried
+across the reset rather than lost. Corroborated by the node's own boot log (`state: persistence
+restored, blocks=3/8 bytes=996/2048` and `content: 1 offer(s) remembered across the restart`).
+
+`IOTDATA_NODE_STATE_BYTES_MAX` went 1024 -> 2048. Measured afterwards, that was HEADROOM and not a
+requirement: a sensor holds 996 bytes and a gateway 630, so both would have fitted. 996 of 1024 is
+97% full, which is close enough to be worth the raise, but the earlier claim that it would not fit
+was wrong.
+
+## I.51 Opportunism: a node takes the answer to somebody else's question -- **BUILT 2026-12-12**
+
+Two nodes fetching the same object ask at different moments and listen at different moments. On a
+shared medium the answer to one of them goes straight past the other, and until today the other
+counted it and threw it away -- `stat_ignored++` on the relay, a bare `return false` in the platform
+runtime. The bytes were free and were refused.
+
+**THE MODULE HAD ALREADY WRITTEN THE FIX.** `on_chunks` rejects a foreign id with the comment
+"somebody else's transfer, overheard", and the stale-tag arm says in as many words: "the cheap fix
+is to accept a stale tag whose bytes still land on the mark: the offset check and the final checksum
+are what actually keep us honest, not the tag". That is exactly what a snarf is, so it is one
+function with an `overheard` flag and two doors -- not a second copy of the assembly rules, which
+are the rules a checksum failure cannot localise.
+
+**WHAT A SNARF MAY DO**, and the list is short because every item is a refusal:
+
+| condition | answer |
+|---|---|
+| no transfer of ours running | refused, first test |
+| CHUNKS for an id that is not the one we are fetching | refused on the id, no counter touched |
+| a run that does not land on our high-water mark | skipped, exactly as our own would be |
+| a foreign TAG, bytes on the mark | **TAKEN**, counted `stat_snarfed` |
+
+`stat_snarfed` is counted APART from `stat_served` deliberately: served bytes cost us an ask and are
+what the re-ask arithmetic is judged on, snarfed bytes cost nothing, and one counter for both would
+make an opportunistic transfer look like an efficient one.
+
+**THE SEAM IS NARROW ON PURPOSE, AND IS NOT THE OFFER DOOR.** A foreign frame is NOT routed to the
+`content` callback, because that is where a MANIFEST arrives and "nothing off the air may touch an
+offer of ours" is the rule the manifest audit called chief -- one frame could otherwise destroy a
+gateway's image. So there is a second callback, `content_overheard`, wired only to the snarf. A node
+that does not register it behaves precisely as it did before the hook existed.
+
+**IT IS NOT A MESH AND NOT A CACHE.** We do not relay, do not answer, and do not remember an offer
+we were not sent. A relay that could ANSWER is a separate, unbuilt thing -- see the proposal below.
+
+**AND THE SEQUENCE DOES NOT SOFTEN FOR IT.** A snarfed run lands on the high-water mark or it is
+skipped, so two requesters help each other only where their progress happens to meet. That is a real
+limit of sequential assembly, not an oversight: the 5 K rung is where the VALUE of this gets
+measured rather than assumed, and it may well turn out to be modest.
+
+**PROVEN ON THE HOST, NOT YET ON THE AIR.** Two unit tests: one asserts the ordinary door refuses
+the bytes (`ERR_STATE`, `stat_stale == 1`) and the snarf door then takes the very same bytes to a
+complete, checksum-verified object -- the ordering is the proof that the snarf is what changed the
+outcome. The other walks the three refusals. Mutation-checked: dropping `!overheard` fails exactly
+the four assertions that matter.
+
+## PROPOSAL (unbuilt): a relay that can ANSWER
+
+Every transfer proven anywhere is served by the gateway, because `node_content_attach` on the relay
+takes no request handler -- the gateway's takes four callbacks, the relay's three. So
+sensor-to-relay transfer is not a gap in the suites, it is a gap in the product, and it is the one
+line of `doc/content-coverage.md`'s class table that bounds the whole file.
+
+**NOT BY COPYING THE GATEWAY'S RESPONDER.** That is ~60 lines of application code wrapping one
+platform call (`iotdata_node_content_transfer_answer_from`), and a second copy would be a second
+place for the serving rules -- the radio's room (I.21), the maxframes ceiling, the drop hooks, the
+stop-on-refusal rule -- to drift. The shape that does not rot is a platform responder taking a send
+callback, with the gateway moved onto it and the relay then getting it for nothing.
+
+**WHY IT WAS NOT DONE ON 2026-12-12.** It touches the one node every content suite depends on, and
+"small reviewable steps, because every one gets flashed" applies most exactly where a mistake takes
+the whole suite with it. The snarf above was done instead: it is additive, inert unless registered,
+and it is what the 5 K rung actually needs.
+
+---
+
+### SHARPENED 2026-12-12 night, so the decision is a yes/no and not a design session
+
+Read `iotdata_gateway_node_content.h:155-233` (`gateway_content_request`) with this list beside it.
+Of its ~60 lines, **four things are the application's and the rest is not**:
+
+| in the gateway today | what it really is |
+|---|---|
+| `iotdata_node_drop_should(RX/TX, ...)` | platform already, on both nodes |
+| `_gateway_content_node->room()` | "how many bytes will my radio take" -- a callback |
+| `node_send_down(node, out, n, from, TLV_CONTENT, false)` | "put this frame on the air at that station" -- a callback |
+| `PRINTF_INFO`/`PRINTF_WARN` | the caller's, per the node-header rule: *the facts and a formatter, and the caller picks the level* |
+
+Everything else -- the RANGES check, I.21's radio-room sizing, the `maxframes` ceiling being a
+ceiling and not an instruction, `skip` accumulating across frames, break-not-continue on a dropped
+answer, stop-on-refusal because the requester's own quiet clock is better informed -- is serving
+POLICY with no application content in it, and is exactly the set of rules that must not exist twice.
+
+**THE SIGNATURE, so the seam is arguable before it is written.** In
+`iotdata_node_content_transfer.h`, beside `answer_from`, which it wraps:
+
+```c
+typedef size_t (*iotdata_node_content_serve_room_fn)(void *ctx);
+typedef bool   (*iotdata_node_content_serve_send_fn)(void *ctx, uint16_t to, const uint8_t *tlv, size_t len);
+
+typedef struct {               /* what happened, for the caller to log in its own voice */
+    uint32_t frames, chunks;
+    size_t bytes;
+    uint32_t id;
+    uint8_t tag, maxframes;
+    bool refused;              /* the radio or a drop rule stopped the burst early */
+} iotdata_node_content_served_t;
+
+/* Answer one RANGES request. Returns false when there was nothing to say. */
+bool iotdata_node_content_serve(iotdata_node_content_t *c, uint16_t from,
+                                const uint8_t *req, size_t reqlen,
+                                iotdata_node_content_serve_room_fn room,
+                                iotdata_node_content_serve_send_fn send, void *ctx,
+                                iotdata_node_content_served_t *out);
+```
+
+Two callbacks and a context, which is the shape `iotdata_node_content_manifests_*` already uses for
+origination -- so it is not a new pattern, it is the existing one applied to the other direction.
+
+**THE FOUR CALL SITES.**
+1. `iotdata_node_content_transfer.h` -- the new function. Pure; no node state, no clock (the
+   gateway's comment on why `now_ms` is unused stays true and moves with it).
+2. `iotdata_gateway_node_content.h` -- `gateway_content_request` becomes the drop hook, one call,
+   and one `PRINTF_INFO` of the returned struct. This is the step that must regress nothing.
+3. `relay_node.h` -- `node_content_attach` gains the request handler it does not have. A SETTER
+   beside `node_content_overheard_attach` rather than a fifth argument, for the reason that setter
+   already gives: the host suite calls `node_content_attach` and has no interest in serving.
+4. `relay_node_content.h` -- `relay_content_request`, the mirror of the gateway's: the RX drop hook
+   above it (I.46 ordering), `node_downstream_originate` as the send, and `ESP_LOGI` of the struct.
+
+**THE ORDER THAT KEEPS IT REVIEWABLE, and it is three commits and not one.**
+(i) add the platform function with host tests and NO caller -- inert, provable, nothing deployed
+behaves differently; (ii) move the gateway onto it -- the risky step, and the one whose whole
+success criterion is *every existing content suite still passes unchanged*; (iii) register it on the
+relay, which is the only step that adds a capability.
+
+**HOW IT IS PROVEN, and the host half comes first because it can.**
+`test_node_content_lifecycle.c` already stands up four nodes and moves real frames between them, so
+a relay-serves-a-sensor exchange is a host test and not a bench test. The bench then needs the thing
+the matrix has never had: a transfer whose holder is the RELAY. Two new items, one object each,
+sensor as requester -- and crucially `node.content_transfer_one_frame` and `..._one_at_a_time`
+become *parameterised by holder* rather than copied, since both already take their requester as an
+argument.
+
+**WHAT TO WEIGH.** It is the only thing standing between the suites and
+`doc/content-coverage.md`'s whole class table, and it deletes 60 lines of application code while
+adding a capability. Against: step (ii) is a change to the serving path of the one node that every
+content suite depends on, so a mistake there reads as "content is broken" everywhere at once. The
+mitigation is that (ii) is separable, individually revertible, and has an exact success criterion
+that costs one suite run to check.
+
+## I.52 A withdrawn offer can come back, and a revoked one comes back describing nothing -- **FOUND 2026-12-12, FIXED 2026-12-12**
+
+Found while working out why the test harness needed two passes to clear an offers table. The harness
+workaround is in place; the product issue is not, and it is the more interesting half.
+
+**THE WINDOW.** On a relay and on a gateway the offers image is written by
+`iotdata_node_content_manifests_persist_sync()` + `iotdata_node_state_touch()` on the MANIFESTS
+tick, and `iotdata_node_state_tick()` then writes at most once per
+`IOTDATA_NODE_STATE_SAVE_MS` -- **60 seconds**. So from the moment an operator's `forget` or
+`revoke` takes effect in RAM, there is up to a minute in which the stored image still describes the
+old table. A restart in that minute restores the row.
+
+(A sensor does not have this: its flush is write-through and unconditional at the end of every
+cycle, which is why the log-only path needed no workaround.)
+
+**WHY REVOKE IS WORSE THAN FORGET.** The two halves of a revocation do not share the window:
+
+| half | when it becomes durable |
+|---|---|
+| the bytes are destroyed | **immediately** -- the store writes through to the filesystem |
+| the row is cleared | up to 60s later, on the state tick |
+
+So a node restarted inside that minute comes back **offering content it does not have**, and the
+§3 re-origination cadence will then advertise it. A requester hears a manifest, asks, and is told
+"we have none of it" -- by the node that just offered it. That is a worse state than either half
+alone, and it cannot happen on a sensor.
+
+**TWO FIXES, AND THEY ARE COMPLEMENTARY RATHER THAN ALTERNATIVES.**
+
+1. **Flush on an operator mutation.** A forget or a revoke is rare and deliberate; spending one
+   flash write to make it durable before the node says it is done is the honest cost. This fixes the
+   operator-intent case exactly, and is where I would start.
+2. **Refuse an incoherent row at RESTORE.** A row marked `local` whose bytes the store does not hold
+   cannot be served, so advertising it is a lie whatever caused the divergence. Dropping it at
+   restore is an invariant rather than a patch for one race -- and it catches any OTHER way the two
+   can diverge, which is the better property. NB it applies to `local` rows ONLY: a `heard` row
+   legitimately has no bytes, because hearing precedes fetching.
+
+(2) needs the store at restore time, which `..._persist_restore()` is not currently given -- three
+call sites and the unit tests. (1) is app-level, because persistence is wired per application.
+
+**NOT FIXED TONIGHT, deliberately.** It is a narrow race, the harness is no longer fooled by it, and
+both fixes touch the module and the three applications that this session has already changed a great
+deal. Reviewing I.50/I.51 against a diff that also re-shapes the restore signature is worse value
+than reading this paragraph. Measured from the code, not reproduced on hardware -- reproducing it
+means a restart inside a 60s window, which is the kind of test that wants the fix to exist first.
+
+---
+
+### ADDENDUM, two hours later: the bench reproduced it, by a path this entry does not list
+
+`node.content_manifest_expire/expiry_withdraws_durably` failed on the relay with the lapsed row
+intact across the restart:
+
+```
+FAIL  AND IT STAYS WITHDRAWN across a restart
+      still present: f1b006 96 bytes, 3 chunks, crc64 0x9EDEC827..., gen 2, 1m, ours, lapsing-0.1
+```
+
+**THE PATH I DID NOT NAME WAS THE COMMONEST ONE.** Everything above is about an operator's `forget`
+or `revoke`. The withdrawal that actually failed is the one the MANIFESTS TICK does by itself -- an
+offer reaching the end of its stated life -- and it goes through the same `touch()` and therefore
+the same 60s window. So does the operator's age broom, and so does a narrowed cap trimming the
+table. I enumerated the two withdrawals a person asks for and missed the three the node does on its
+own, which between them are every withdrawal that will ever happen in a field.
+
+**AND IT NEEDED NO CONTRIVED TIMING.** The entry says reproducing it "means a restart inside a 60s
+window". It means nothing of the kind: the suite lapses an offer and restarts the node on the next
+line, because that is the natural way to ask whether a withdrawal is durable. Any test of
+durability lands inside the window by construction. The race is only narrow in the sense that a
+person would have to be quick; a test is quick by nature, and so is a power cut.
+
+**WHY IT HAD BEEN PASSING.** Before I.50 the offers table was RAM, so the restart cleared it
+whatever had been written, and the assertion passed for a reason that had nothing to do with what it
+claimed. I.50 made the claim real and the claim was false. (The same item passes on the GATEWAY,
+whose durable record for an offer of its own is the sidecar beside the bytes, written on the spot --
+which is exactly why the asymmetry went unnoticed: one class had a second, synchronous record.)
+
+**THE FIX, AND IT IS NEITHER OF THE TWO ABOVE.** The state module already draws the distinction this
+needs, in its own words: `touch()` is for "coming back a little stale is merely lossy", `flush()`
+for "coming back BEHIND is unsafe". A GAIN is the first kind -- the advertiser re-states its offers
+on a cadence, so a lost row comes back by itself. A WITHDRAWAL is the second kind. So:
+
+> **A withdrawal is write-through; a gain is write-behind.**
+
+In `relay_node_content.h` and `iotdata_gateway_node_content.h`, where the owner already calls
+`persist_sync`: flush when the manifests tick reports released rows (`gone > 0`, which is exact for
+the three the tick does) or when the row count has SHRUNK since the last write (which catches the
+operator's forget and revoke, arriving between ticks with no `gone` behind them). Otherwise touch,
+as before.
+
+The cost lands where it is rare: `persist_sync`'s own note is that a table changing a few times a
+week must not rewrite flash every minute, and this adds a write only when a row LEAVES. Nothing
+about the gain path changes, so the battery argument is untouched.
+
+**THE RESIDUE, NAMED.** A withdrawal and a gain inside one tick window leave the count unmoved and
+are written behind. On these nodes the manifests tick runs every few seconds, so the window is
+small -- but it is not zero, and fix (2) above (refuse an incoherent `local` row at restore) remains
+the invariant that would close it along with every other way the two records can diverge. It is
+still worth doing; it is no longer the difference between a durable withdrawal and an imaginary one.
+
+## I.53 "Nobody has stated this one" is a question the CONFIG framework cannot answer, and a fix that asked it stopped working -- **FOUND and WORKED AROUND 2026-12-12**
+
+A one-line change undid a fix that had been measured working the day before, and the reason is a
+property of the config store that is documented, deliberate, and easy to forget.
+
+**THE SHAPE OF THE MISTAKE.** A windowed node has to pace its content re-asks on its own cycle: an
+answer that misses a receive window cannot arrive until the next one, so one exchange is worth the
+holder's drain PLUS a whole cycle. The sensor template derives that (`roundtrip = cycle_s +
+ROUNDTRIP_S`, `reask = roundtrip + 10`) and it worked -- a kilobyte went `asked 3, served 6, chunks
+32, skipped 5` and the checksums matched.
+
+Then the same block was made config-aware, so that an operator could override it, using what looked
+like the module's own precedence:
+
+```c
+if (pol.reask_s == 0u) pol.reask_s = derived;   /* 0 means "I am not stating this one" */
+```
+
+**AND THAT TEST IS ALWAYS FALSE.** The config store is DENSE -- `save()` writes every row and
+`load()` applies defaults and then overwrites them -- and the config default for each of these rows
+*is* the build default. There is a `_Static_assert` in `iotdata_node_content_transfer.h` pinning
+them together as "one number in two places", which is a good property for a different reason and
+this one's undoing. So `iotdata_node_config_u16(CONTENT_TRANSFER_REASK_S)` returns **25** on a node
+nobody has ever configured, the derivation never ran, and the sensor went back to always-on timings:
+
+```
+content: pacing -- re-ask 25s, round trip 20s, store patience 90s (cycle 60s, configured)
+content: transfer of 001013 ended (asked 3, served 2, chunks 12, skipped 5, stale 0)
+content: 001013 no such content id
+```
+
+A 25s re-ask on a 60s cycle asks again twice before any answer can physically land, and a 90s
+patience ends the insert inside two cycles. **It is I.37 in its third costume**: four healthy-looking
+counters and no object. (The first costume was the build defaults themselves; the second was setting
+the policy AFTER `transfer_begin`, so the widened tolerance never reached the store.)
+
+**THE FRAMEWORK ALREADY SAYS SO, AND NAMES THE FIX.** `iotdata_node_config.h`, beside
+`_iotdata_node_config_written`:
+
+> *A per-row CHOSEN flag ... is the right answer: it records the DECISION, survives a reboot and
+> survives a firmware change. It is sequenced with the SETTINGS lift because that already needs an
+> image format change ... AND NOT differs-from-default, WHICH IS THE TRAP.*
+
+So the question "has anybody told this node otherwise" is not answerable today by design, and the
+thing that would answer it is deliberately deferred (see I.25). A `!= default` comparison is not a
+substitute: change a default and every untouched row starts reporting as deliberately chosen.
+
+**THE WORKAROUND IS TO STOP ASKING.** The derivation is applied as a **FLOOR** over whatever the rows
+say, in the same direction and for the same reason `policy_set` raises `stall_s` and never shortens
+the re-ask:
+
+> Raising a re-ask period spends LESS airtime on a shared medium, so it is the safe way to be wrong;
+> and a period below one cycle guarantees asking again before an answer can arrive.
+
+An operator who states 300s keeps 300s. One who states 25s on a 60s cycle gets 90s, because 25s is
+not a figure the hardware can honour -- the same judgement as a store refusing to be more patient
+than its own writer. `stall_s` is not computed at all: `policy_set`'s clamp derives the only value
+that can be right from the other two, and it is the one of the three an operator cannot get wrong by
+stating it too small.
+
+**WHAT TO TAKE FROM IT, beyond the arithmetic.** The precedence rule "0 means unstated" is sound
+*inside a module*, where a caller fills a struct and a zero really is a caller's silence. It does
+not survive being read out of a dense persistent store, where every field always has a value. A
+seam that carries intent needs somewhere to record intent, and until the CHOSEN flag exists the only
+honest options are a floor (take the operator's figure unless it is impossible) or a separate row
+that means "derive" explicitly. A floor costs nothing and cannot be forgotten.
+
+**AND THE LOG LINE WAS LYING TOO**, which is why this took a run to find rather than a reading. It
+ended `, configured` or `, derived` on exactly the test that is always false, so it said "configured"
+on a node carrying no configuration. It now reports whether the WINDOW raised anything -- `, raised
+to what a window allows` against `, as configured` -- which is the one thing a reader cannot work out
+from the three numbers, and was the difference between a transfer that completed and one that did
+not.
+
+## I.54 A duty-cycled requester asks without checking it will still be listening; and on a deep-sleep build the hold that was meant to help it is a hang -- **FOUND 2026-12-12, half FIXED, half a DESIGN CHOICE for Matt**
+
+Two faults on one path, found an hour apart: the first on the bench, the second by reading the code
+the first one led to. They are the same mistake at two levels -- **being awake is not the same as
+listening** -- which is the third time this tree has paid for that distinction (the console lock's
+notes record the other two).
+
+### (a) THE ASK WENT OUT WITH 20 MILLISECONDS OF WINDOW LEFT -- fixed
+
+`node.content_transfer_one_frame`'s 128-byte object to a sensor:
+
+```
+sensor:   content: transfer of 00101a ended (asked 3, served 0, chunks 0, skipped 0, stale 0)
+gateway:  057D asked for 00101a attempt 1 -- 1 of 4 frame(s), 4 chunk(s), 135 byte(s)
+          057D asked for 00101a attempt 2 -- 1 of 4 frame(s), 4 chunk(s), 135 byte(s)
+          057D asked for 00101a attempt 3 -- 1 of 4 frame(s), 4 chunk(s), 135 byte(s)
+```
+
+The holder answered **every ask, in full**. The requester received **none of them**, and all four of
+its counters are zero -- so the chunks never reached the transfer at all, which rules out the snarf
+door, a stale tag and a skipped run alike. (That the summary line could not rule out the snarf door
+without a journal and two logs is why it now prints `snarfed` as well.)
+
+**THE CAUSE IS A TIMESTAMP.** The sensor's own log:
+
+```
+I (576186) content: fetching 00101a, 128 byte(s), 4 chunk(s)
+I (576246) receive: window closed (13 frame(s) heard, 7 for us)
+```
+
+The `content-fetch` command arrived **60ms before the window shut**, so the first ask went out into
+a window that was already over. An answer is not instant -- the holder reads the ask on its own
+tick, builds a burst and airs it, measured at 5-10s here -- so it arrived during the sleep. Then the
+90s re-ask against a 60s cycle kept missing. The same run's KILOBYTE, to the same node from the same
+holder, asked 4s after a window opened, had its first chunks 5.2s later and completed clean. The
+entire difference between the two was where in the window the ask fell.
+
+**AND THE ASK IS THE EXPENSIVE THING TO WASTE**, which is what makes this worse than slow:
+`transfer_ask()` counts the attempt and stamps the quiet clock, so an ask that cannot be answered
+also buys a whole re-ask period of silence. Three such asks exhausted a 260s tolerance having
+achieved nothing.
+
+**FIXED, in three parts, all in the sensor template:**
+
+1. `iotdata_node_window_left_ms()` (new, in the runtime) and a guard in `_iapp_content_ask` placed
+   **before** `transfer_ask()`: no ask leaves unless the window has a round trip left in it. The
+   margin is the BUILD's `ROUNDTRIP_S` (20s) and not the derived figure (80s) -- the derived one
+   measures ask-to-answer *across a sleep* and would exceed the window, refusing every ask ever.
+2. `stat_asked == 0` is itself a reason to ask, so a first ask the guard refused goes out at the
+   next window with room rather than waiting a full re-ask period for `due` to come true.
+3. **The re-ask period is rounded up to a whole cycle** (90 -> 120 on a 60s cycle). With (1) in
+   place every ask leaves near a window's start, so the real interval between asks is always a
+   multiple of the cycle whatever the policy says -- and `policy_set` derives the store's patience
+   from that number, so an understated period understates the tolerance and the insert can be
+   abandoned between two asks that were always going to be that far apart.
+
+### (b) ON A DEEP-SLEEP BUILD, A TRANSFER IN FLIGHT HANGS THE NODE -- mitigated, not fixed
+
+Found by reading `iapp_sleep()` after (a). This one **cannot be reproduced on this bench**, which
+builds `NO_SLEEP_DEEP=1` -- the same blind spot that hid the offers-persistence bug, and the second
+time it has mattered.
+
+The light path (`deep == false`) delays and **never consults the inhibitor registry at all**. The
+deep path does, and this is the shape of it:
+
+```
+lora_stop();                                     /* the cycle's exec ends here */
+...
+while (iotdata_node_sleep_inhibited(now, &why)) {   /* "sleep: NOT ALLOWED -- deferring" */
+    diagnostics_tick(); console_tick(); content_tick();   /* the STORE, not the transfer */
+    delay(10);
+}
+esp_deep_sleep(...);
+```
+
+- a transfer in flight **is** an inhibitor (`_iapp_content_inhibits_sleep`), so it is one of the
+  things that puts the node in this loop;
+- `iotdata_node_content_transfer_active()` is a plain flag that **only
+  `iotdata_node_content_transfer_tick()` ever clears**;
+- that tick was **not called in this loop**.
+
+So a transfer still live when the cycle ended held the node here with no path out: awake, powered,
+radio already stopped, and nothing able to time the transfer out. On a battery node that is a hang,
+not a delay. `_iapp_transfer` is a plain static rather than RTC-held, so the transfer could not have
+survived the sleep anyway -- which is *why* it inhibits sleep, and is the knot at the centre of this.
+
+**MITIGATED** by ticking the transfer in that loop, so its own stall tolerance expires and the loop
+exits. It is safe to call there only because of (a): `_iapp_content_ask` now refuses while the window
+is shut, so the tick cannot try to air a re-ask into a stopped radio -- which is precisely the fault
+the console lock's note records as `uart driver error` from a locked sensor writing to a UART that
+did not exist yet.
+
+**THE MITIGATION DOES NOT MAKE IT WORK.** A node held in that loop is deaf, so the transfer can only
+ever stall. With a 60s cycle and a 120s re-ask, every transfer of more than one burst straddles a
+cycle boundary -- so on a deep-sleep build transfers would reliably *fail* rather than hang. The
+real answer is a design choice, and it is Matt's:
+
+**(A) HOLD THE NODE AWAKE WITH THE RADIO UP.** The receive-window loop is already the one place that
+holds the node while listening; what breaks the hold is the `cycle_due_ms` yield, which drops out to
+the cycle and thence to the sleep decision. Re-enter the receive loop while a radio-needing inhibitor
+is held, instead of sleeping. Simple and local; costs battery for the duration of a transfer, bounded
+by `stall_s`.
+
+**(B) LET A TRANSFER SURVIVE A DEEP SLEEP.** Make the transfer state RTC-held and the store's insert
+resumable (both backends are append-only with a `wr_held` mark, so resuming is reopening and
+appending), then **drop the sleep inhibition for transfers entirely**. The node sleeps normally,
+wakes, opens its window, and the cycle-quantised re-ask goes out at the opening: one burst per cycle,
+no extra awake time at all.
+
+**(B) is the one that fits what (a) just built** -- a re-ask that is a whole number of cycles is
+already a description of "one exchange per cycle" -- and it is the only one of the two that suits a
+node expected to run for years on a battery. It is also the larger change, and it touches the store.
+(A) is a day's smaller and would unblock a field OTA sooner.
+
+**A NOTE ON THE BENCH.** `NO_SLEEP_DEEP=1` has now hidden two defects in the content work. Neither
+was subtle in the code; both were invisible in a run. A suite that exercises content on a node built
+to deep-sleep is a gap, and the "deep" test class Matt has already specified is where it belongs.
+
+
+## I.55 Every exchange of a transfer cost a whole re-ask period, so 5 KB to a sensor took nineteen minutes and did not finish -- **FOUND 2026-12-12, FIXED 2026-12-12**
+
+**WHERE.** `iotdata_node_content_transfer_due()` in `iotdata_node_content_transfer.h`.
+
+**THE MEASUREMENT, which is the whole of the case.** The 5 K rung's first ever run, one 5120-byte
+object (160 chunks) to a sensor:
+
+```
+I (304766)  content: fetching 00101e, 5120 byte(s), 160 chunk(s)
+I (310996)  content: 00101e 192 of 5120 bytes
+I (434836)  content: 00101e 384 of 5120 bytes          <- 124s later
+I (566316)  content: 00101e snarfed 6 chunk(s) from somebody else's answer -- 960 of 5120 bytes, free of charge
+I (1457426) content: 00101e 4224 of 5120 bytes         <- nineteen minutes in, four fifths there
+I (1777206) content: transfer of 00101e ended (asked 10, served 19, snarfed 3, chunks 132, skipped 35, stale 0)
+```
+
+Nineteen minutes for four fifths of 5 KB, and then abandoned. Nothing was broken: every burst that
+was asked for arrived, the snarf door worked, the checksum would have matched. The transfer simply
+spent most of its life **waiting with the medium idle**.
+
+**THE CAUSE.** `_due()` paced on `quiet_ms()`, which is the later of the last ask and the last byte:
+
+```c
+return iotdata_node_content_transfer_quiet_ms(t, now_ms) >= reask_s * 1000u;
+```
+
+`moved_ms` is there for a good reason -- a multi-frame answer drains over several of the holder's
+ticks, and re-asking in the middle of a burst bumps the tag and invalidates the rest of it -- but the
+consequence was that a **successful** exchange restarted the same clock a **lost** one did. On a
+sleepy node `reask_s` is quantised up to two whole receive cycles (120s: an answer that misses our
+window cannot arrive until the next one, which is I.54's fix), and a burst is 24 chunks. So the
+object advanced 768 bytes per 120s however well the air was behaving, and 160 chunks is seven
+exchanges: fourteen minutes of floor, against a stall tolerance of 320s that only had to be unlucky
+once.
+
+**THE FIX: ONE CLOCK, TWO QUESTIONS.** `_due()` now says yes to either of
+
+- **SILENCE** -- nothing for a whole `reask_s`. Unchanged, and deliberately so: a re-ask is a second
+  request for bytes nobody sent, it spends airtime on a shared medium, and it may be answering a
+  question the holder already answered (`stat_stale`).
+- **PROGRESS** -- the last ask was answered **and** the answer has stopped arriving
+  (`IOTDATA_NODE_CONTENT_TRANSFER_SETTLE_S`, 8s). This is a **continuation**, not a retry.
+
+with a new `moved_since_ask` flag -- set when a run is written, cleared when an ask goes out -- as the
+gate on the second arm.
+
+**WHY THIS IS NOT "ASK MORE OFTEN".** The object's total ask count is set by its chunk count and the
+burst size: seven asks for 160 chunks, before and after. What changes is *when* they are placed. So
+the airtime per object is identical and the transfer stops leaving the medium idle while a job the
+operator asked for sits half-written. And the fast arm is spent by the ask it buys: lose the answer
+and the flag stays clear, so **the cost of silence is exactly what it was**. A holder that stops
+talking cannot be hammered.
+
+**WHAT IT IS WORTH, by class.** On an always-on node an exchange costs the settle delay instead of
+`reask_s` (8s against 25s). On a sleepy node the app's own window gate -- no ask unless a round trip
+of window remains -- means the continuation mostly fires at the **next window opening** rather than
+eight seconds later: one exchange per cycle instead of one per two. 5 KB goes from ~14 minutes of
+floor to ~7; 32 KB from ~86 to ~43; and the ~250 KB deep test from eleven hours to under six.
+
+**IT DOES NOT DISTURB I.54(B).** That design shape -- a transfer that survives a deep sleep, with
+one exchange per cycle at the window opening -- is exactly what this produces on a sleepy node. The
+two agree; this one just stops the *other* cycle being spent on nothing.
+
+**THE SETTLE DELAY IS SIZED ON THE INTER-FRAME GAP AND NOTHING ELSE**, because the one thing it must
+not do is fire inside a burst. Measured on the same run, consecutive frames of one answer were 1.12s
+apart, consistently; 8s is seven frame times. If `stat_stale` ever reads high, that is the number to
+raise -- it would mean bursts arriving more widely spaced than this, which is a holder-side drain
+rather than loss.
+
+**COVERED** by `test_a_continuation_is_due_sooner_than_a_re_ask()` in
+`iotdata-platform/tests/unit/test_node_content_transfer.c`: silence still costs the full period, the
+continuation is not due inside the settle and is due on it, the flag is spent by the ask it buys, and
+a duplicate run buys nothing.
+
+
+## I.56 A blind downlink is sent twice, and the second copy ACTS -- minutes later, on an item that has moved on -- **FOUND 2026-12-12, HARNESS FIXED, one open question for Matt**
+
+**WHAT HAPPENED.** `node.content_manifest_revoke_and_destroy`'s mid-transfer revocation item failed
+two assertions on a node where the feature under test (I.48) was working perfectly:
+
+```
+I (429226) content: fetching 00101c, 1024 byte(s), 32 chunk(s)   <- the item's fetch
+I (442116) content: offer heard -- no offer                       <- the revocation arrives
+I (442146) content: transfer of 00101c ended (asked 1, ...)       <- abandoned within 30ms: I.48 works
+I (444236) content: offer heard -- 00101c ... revmid-...-doomed    <- a QUEUED advertisement, after
+I (486736) content: fetching 00101c, 1024 byte(s), 32 chunk(s)   <- A DUPLICATE FETCH, acting
+I (799616) content: fetch 00101D refused -- wrong state           <- the next assertion, blocked
+I (806616) content: transfer of 00101c ended (asked 3, served 0, chunks 0, skipped 0, stale 0)
+```
+
+Three mechanisms, each correct alone, composing into a failure:
+
+1. **A command to a sleepy node is blind, so the harness sends it more than once** -- and the repeat
+   is deliberately *discriminated* (`--again`) so that nothing dedupes it (see
+   down-retry-needs-discriminator). The wait before the repeat was 35s, which is **shorter than the
+   60s receive cycle the node can first act on it in**, so essentially every command to a sensor was
+   sent at least twice. The second copy is queued and delivered whenever the down path next can.
+2. **A revocation keeps no tombstone, on purpose** (§3, and I.52's note: a stored "this was revoked"
+   is the live flag §3 warns against). So an advertisement of the same id built before the revocation
+   and delivered after it legitimately **re-creates the row**.
+3. **A fetch against a live row is accepted**, as it must be -- and the holder has destroyed the
+   bytes, so nothing can ever arrive. The transfer then holds the node's one insert slot for the
+   whole `stall_s` (320s on this class) and every other content job is refused `wrong state`.
+
+**FIXED IN THE HARNESS**, at (1), which is the only one of the three that was actually wrong:
+`_air_tell`'s wait between attempts is now a whole receive cycle plus the holder's drain (90s), and
+four attempts rather than six so the outer bound barely moves. A retry is for a **lost** command; a
+wait shorter than the cycle made it a retry for a **sleeping** one, which is the normal case rather
+than the failure. The same reasoning applied to `_control_read`'s watch window, which was 25s against
+a 60s cycle and therefore caught about one answer in three.
+
+**THE OPEN QUESTION, AND IT IS A PROTOCOL ONE.** A requester asking for an object the holder no
+longer has gets **silence** -- there is no "I don't have that" on the wire, so a destroyed object and
+a lost frame are indistinguishable to the asker, and the only thing that ends the transfer is the
+stall tolerance. Options, none taken:
+
+- **(A) A REFUSAL TLV.** The holder answers an unanswerable RANGES with a short refusal naming the
+  id. The requester can then abandon at once instead of waiting out `stall_s`. Costs a wire addition
+  and one more thing a malicious station can say about an object it does not own -- which is exactly
+  the ground I.52 and the foreign-manifest rule had to fight over, so it needs the same care: a
+  refusal must only be believed from the station the manifest named.
+- **(B) NOTHING.** `stall_s` already bounds it, the case is rare in the field, and silence is the
+  one answer that cannot be forged. The cost is that one dead transfer blocks the node's only insert
+  slot for five minutes.
+
+My own reading is (B) for now and (A) when the relay becomes a responder (the proposal below), since
+that is when "several holders, any of which may not have it" stops being hypothetical. **Matt's
+call.**
+
+
+## I.57 "I am busy" and "you already have it" were the same refusal, so neither could be tested -- **FOUND and FIXED 2026-12-13**
+
+**WHERE.** `_iapp_content_fetch` in the sensor template and `relay_content_fetch` in the relay, both
+returning `IOTDATA_NODE_CONTENT_ERR_STATE` for an object the node already holds whole.
+
+**WHY IT MATTERS, and it is not the wording.** `ERR_STATE` means *"something else is in progress, or
+nothing is"* -- its own comment says so -- and it reaches an operator as `content: fetch <id> refused
+-- wrong state`. The two situations behind that one word are opposites:
+
+- **busy**: ask me again in a few minutes, and the thing you asked for will happen.
+- **already held**: never ask again, there is nothing to do.
+
+An operator told the first when the second is true goes looking for a transfer that does not exist.
+And a suite could not assert either one: an item claiming *"a fetch of an object we already hold is
+refused"* would have passed just as well against a node that happened to be busy with another
+transfer -- the same shape as the three instrument faults of 2026-12-12 (friction P.42, P.43, P.45),
+where the output a working feature produces is also the output a broken one produces.
+
+**FIXED** by appending `IOTDATA_NODE_CONTENT_ERR_HELD` ("already held, whole") to the status enum --
+appended, per that enum's own rule, because a value reaches a log and will reach a record -- and
+returning it from both fetch paths.
+
+**THE ORDER OF THE TWO TESTS IS PART OF THE CONTRACT, and the suite asserts it.** The manifest is
+checked FIRST on both classes, so an object a node holds but nobody has described is `no such content
+id` and not `already held`: a transfer verifies against what it was promised, and nothing promised
+this. `node.content_store_inspect`'s last item walks all three cases in order.
+
+**COVERED** by `node.content_store_inspect/the_two_refusals_a_fetch_can_give` (relay, at its
+console) and by the over-air half of that file's sensor item.
+
+
+## I.58 Three answers put on the air, not one chunk received -- **OPEN, and the experiment that would settle it is named below**
+
+**WHAT WAS MEASURED (2026-12-13, node.content_store_inspect's sensor item).** A 128-byte object,
+one burst, to a sensor 20cm from the holder:
+
+```
+I (367906) content: fetching 001022, 128 byte(s), 4 chunk(s)
+I (687776) content: transfer of 001022 ended (asked 3, served 0, snarfed 0, chunks 0, skipped 0, stale 0)
+```
+
+Three asks over the 320s the store is told to be patient for, and **nothing**. The holder's journal
+has every one of them answered and on the radio:
+
+```
+04:23:35.927 node: down -> 57D (142 bytes, tracked, content)
+04:23:36.768 device-e22900t22: write: sent 142 bytes
+04:23:36.770 content: 057D asked for 001022 attempt 1 -- 1 of 4 frame(s), 4 chunk(s), 135 byte(s)
+```
+
+**THE REQUESTER'S OWN COUNTERS SAY WHERE IT WAS LOST.** `skipped 0, stale 0`: nothing arrived and
+was refused for landing off the high-water mark, and nothing arrived carrying a spent tag. The
+content module was never offered a byte. The node was awake throughout -- it holds its receive
+window open for a transfer and logs `receive: yielding a held window` at each cycle boundary -- and
+the same object, asked for again as a fresh transfer eight minutes later, arrived on the first ask
+(`asked 1, served 1, chunks 4`).
+
+**AND IT IS NOT "BIG FRAMES DO NOT FLY".** The same night, on the same bench, the 5 KB rung moved
+160 chunks to each of two sensors in frames of about 200 bytes (node.content_transfer_concurrent,
+both copies crc-matched). Whatever this is, it is not the size.
+
+**ONE OF THE THREE HAS AN EXPLANATION AND THE OTHER TWO DO NOT.** Attempt 1 was stepped on: the
+relay put the rebroadcast of the sensor's own 13-byte request on the air 104ms into the holder's
+142-byte transmission, and at 2400bps that frame occupies the channel for ~475ms --
+
+```
+04:23:36.768 write: sent 142 bytes          <- the answer, still transmitting
+04:23:36.872 exec: ECHO to=57D var=0 len=13 <- the relay, transmitting over it
+```
+
+-- which is a collision, and a structural one rather than bad luck: both transmissions are triggered
+by the same event (the sensor speaking), and the relay's forwarding delay and the holder's answer
+latency are of the same order. **Attempt 3 had the air to itself** (`write: sent 142` at
+04:27:36.447, nothing else until 04:27:38.161) and was lost anyway.
+
+**THE CANDIDATES, and what each would predict.**
+
+- **(A) collisions.** Explains attempt 1 exactly. Predicts attempt 3 should have arrived. It did not.
+- **(B) the requester's radio was not in receive at that instant** despite the window being held --
+  a yield boundary, or a reconfiguration between the ask and the answer ~850ms later. Predicts the
+  radio reports nothing read.
+- **(C) the frame was dropped above the radio**, in the node layer, before the content module. The
+  down-frame dedup is the only thing there that discards silently. A chunks answer carries the ask's
+  attempt tag, which the requester bumps per ask, so three answers to three asks differ -- but the
+  tag is **four bits and a fresh transfer starts again at 1**, and the holder's own store said so out
+  loud when the later transfer re-asked: `node: down -> 57D (142 bytes, duplicate, content)`. That
+  frame still flew (the disposition only decides whether to HOLD it), so the dedup blocked nothing
+  measurable tonight. It is an arrangement one wrap away from doing exactly this, though.
+
+**THE EXPERIMENT.** One 128-byte fetch, nothing else on the air, the sensor's E22 at debug level, and
+the holder's `write: sent 142` lined up against the sensor's `rx-forensic` read sizes. If the radio
+never reports the bytes it is (A) or (B) and the next question is which; if it reports them and the
+content counters stay at zero it is (C), and the dedup is the only suspect left. Everything needed is
+already built: this is half an hour with `diag drop` off and one object.
+
+**AND ONE DECISION THAT DOES NOT WAIT FOR IT (Matt's call).** A holder's answer goes out with
+`again = false` -- never discriminated -- on the reasoning that applies to an ADVERTISEMENT, where
+the generation bumps and the bytes differ by construction. An answer has no such property. Making a
+re-answer discriminated (`again = tag > 1`, with the discriminator's bytes taken off the frame's
+room so the encode cannot fail -- I.21's trap) costs six bytes on a retry only, and removes a class
+of silent loss that is invisible from both ends. It is not a fix for what is measured above, because
+the frames did fly. It is a fix for the next thing that looks like it.
+
+**AND IT IS NOT I.59 EITHER, though both end with a requester holding nothing.** The counters tell
+them apart and that is the whole of it: here `skipped 0, stale 0, chunks 0` -- not a byte ever
+reached the content module. There, `chunks 160` -- every byte reached it, was accepted in order, and
+the assembled object was destroyed at commit. Lost-on-the-air and thrown-away-at-the-end are
+different faults with different suspects.
+
+**COVERAGE.** node.content_store_inspect now asks again rather than reporting an empty store as the
+inspect door's fault, and traces what each attempt moved (friction P.42's rule applied to a file
+that had just broken it).
+
+
+## I.59 A whole object, assembled and checked, destroyed at commit -- and not one of the three classes said a word -- **INSTRUMENT FIXED 2026-12-13; the mechanism is UNREPRODUCED**
+
+**WHAT WAS MEASURED (node.content_transfer_concurrent, run 20261213-051859, the 5 KB rung).** One
+sensor, one object, every counter healthy:
+
+```
+I (915906) content: 00101e 5120 of 5120 bytes
+I (915946) content: transfer of 00101e ended (asked 10, served 26, snarfed 1, chunks 160, skipped 30, stale 0)
+I (931896) content: 00101e no such content id
+```
+
+160 chunks of 160, the full 5120 bytes acknowledged by the node's own inspect door, and **sixteen
+seconds later the same node denies holding it** -- with nothing logged in between. The suite then
+failed nine assertions downstream of that one fact, none of which could say what had happened.
+
+**WHERE THE OBJECT WENT.** `_iotdata_node_content_tick_insert` verifies the crc64 at commit; a
+mismatch sets `ERR_CHECKSUM`, destroys the scratch id, and returns `EVENT_INSERT_FAILED`. The
+staging-under-a-scratch-id design is right and stays (a half-object must never wear the real id, and
+a failed assembly must leave the store as it found it). What was wrong is what became of the verdict.
+
+**NOBODY HAD EVER READ THAT RETURN.** A `grep` for `iotdata_node_content_tick` across every
+application in the tree: the only event any caller tested for was `REBOOT_REQUIRED`. The sensor
+template, the survey app, the relay and the gateway all discarded the rest with `(void)`. So the most
+consequential sentence the content module can speak -- *that object you spent eleven minutes
+assembling is gone, and here is why* -- was returned to callers that threw it away. An
+eleven-minute, 160-frame, two-node transfer could fail at its last step and leave the fleet's logs
+reading as though it had never been asked for.
+
+**FIXED, and all three parts are reporting rather than mechanism:**
+
+- `iotdata_node_content_event_name()` in the module, so the three classes say the same five words
+  rather than inventing their own.
+- **The store keeps the insert's identity past the event.** `why` was already kept for exactly this
+  reason; `id`, `offset` and `size` now are too, on both the failure and the success path. `active`
+  is still cleared, so the ONE ACTIVE JOB RULE is untouched and the retained fields are read only
+  through `insert_progress()`/`insert_why()`, which a caller reaches only after the event. The
+  alternative -- every tick site snapshotting the id before the call -- is a snapshot that can be
+  forgotten, and the symptom of forgetting is a report that names object `000000`, i.e. a report
+  that lies. The same argument `insert_begin` already makes about its own bookkeeping.
+- **The relay's existing event line was reporting the wrong thing entirely.** It dispatched to
+  `iotdata_node_console_content_event`, which names a *console upload*'s id and line counts, so an
+  air-delivered insert failing at commit was announced either to nobody or as upload `000000`.
+
+A sensor is the class where this is the only place it COULD be said: a relay and a gateway have a
+console with somebody watching it, a sensor has a log and an air-delivered insert that no caller is
+waiting on.
+
+**THE MECHANISM IS STILL NOT FOUND, and this entry does not pretend otherwise.** The same suite,
+re-run on the build that speaks (run 20261213-062806), passed whole: both items, both sensors, 5120
+bytes each, both copies crc-matched against the holder, snarfing fired on both (2 unasked answers
+taken in the first item, 26 in the second), and the deliberate-loss item discarded 10 of 54 answers
+and still converged. **No `NOT taken` line anywhere.** So the destruction was intermittent, it is
+unexplained, and it can no longer happen quietly: the next occurrence prints
+
+```
+content: 00101e NOT taken -- <status>, at <n> of 5120 byte(s), and the scratch is gone
+```
+
+which names the status that destroyed it. If that status is `checksum`, the first suspect is the
+snarf/sequential-assembly interaction -- the failing transfer carried `snarfed 1, skipped 30`, so
+unasked bytes were landing while asked ones were being refused off the high-water mark.
+
+**NOT THE SAME FAULT AS I.58, and the counters are what separate them.** I.58's signature is
+`skipped 0, stale 0` -- nothing reached the content module at all. This one's is `chunks 160`
+-- everything reached it, was accepted, and was then thrown away at the end. A reader who conflates
+them will go looking for lost frames in a transfer that lost none.
+
+**COVERAGE: none yet, and the reason is worth recording.** No suite can provoke a checksum failure
+on purpose: `diag drop` discards a whole answer, which the sequential assembler then voids cleanly
+and correctly. Corrupting a chunk in flight rather than dropping it would be a new aiming mode on
+that instrument (`chunk n --corrupt`), and it is the right next instrument IF this recurs. Until
+then the honest state is: the failure is now loud, and nothing asserts the loudness.
+
+
+## I.60 An insert occupies TWO ids and only one of them was protected: `content-delete 000001` destroys a transfer in progress -- **FOUND and FIXED 2026-12-13**
+
+**WHERE.** `iotdata_node_content_delete`, whose in-flight guard read
+
+```c
+if (c->rx.active && c->rx.id == id)
+    return IOTDATA_NODE_CONTENT_ERR_STATE;
+```
+
+**WHAT IT MISSES.** An insert stages into a probed SCRATCH id (`0x000001..0x000FFF`) and is renamed
+to the real id only once the crc64 agrees -- a design that is right and stays, because a half-object
+must never wear the id a manifest promised. So from the moment `insert_begin` returns until the
+commit, there are two ids in the store and the guard named only one. Delete the other and the bytes
+go; the insert finds out at its next `insert_write`, which fails with `ERR_STORE`.
+
+**IT IS REACHABLE FROM EVERY DOOR, AND NEEDS NO PRIVILEGE.** `IOTDATA_NODE_ACTION_CONTENT_DELETE`
+parses any u24 and hands it straight down -- it does NOT call `iotdata_node_content_id_is_valid`,
+which exists and would have rejected station `0x000` outright. So `content-delete 000001` at a relay
+console, or the same action in a CONTROL frame off the air, is one word and one frame. The scratch
+space is 4095 ids wide and an insert probes UPWARD from 1, so the id a transfer is using is almost
+always `000001`: the cheapest possible guess is also the right one.
+
+**WHY NOTHING CAUGHT IT.** Scratch ids are the module's private business everywhere else, and the
+code says so in as many words: the inventory omits them (*"a half-built file is nobody's
+business"*), the startup sweep reaps the orphans through the backend rather than through this
+function, and §4 reserves station `0x000` so a scratch id can never appear on the wire. The one door
+that had not been told the rule is the destructive one. And the failure it produces is I.59's exact
+shape from a different cause -- an insert that dies at a step no operator could connect to what they
+typed -- which until last night was reported nowhere at all.
+
+**FIXED** by naming both ids in the one guard:
+
+```c
+if (c->rx.active && (c->rx.id == id || c->rx.scratch == id))
+```
+
+**THE GUARD SAYS *LIVE*, NOT *SCRATCH*, AND THAT IS DELIBERATE.** An orphaned scratch -- what a power
+cut or a reset mid-insert leaves -- must stay deletable: `node.content_lab_clear` depends on it, and
+so does any operator tidying a store the sweep has not reached. Refusing the whole scratch range
+would have traded one hazard for a store nobody can clean.
+
+**COVERED** in `iotdata-platform/tests/unit/test_node_content.c` (`list, delete and describe` ->
+*"but not out from under something that is using it"*), with four checks: the live scratch is
+refused, the staged bytes survive, the insert can still be written to afterwards, and an ORPHANED
+scratch still deletes. **Verified by removing the fix**: exactly the first three fail without it, the
+third one proving the insert really did die (`insert_write` stops returning OK once the staging is
+gone).
+
+**WHAT IS NOT DONE, and is a smaller question for Matt.** The delete action still accepts a malformed
+id rather than refusing it with `ERR_ID` -- `0xFFF123` (the broadcast station) and any scratch id
+reach the store and come back `no such content id`, which is true but is not the complaint. Adding
+`id_is_valid` at the control door would make the three doors agree with the manifest path, which
+already validates there (`manifest.h:1055`, `:1721`, `:1815`). It is one line and it changes an
+answer an operator may have learned to read, so it is a compatibility judgement rather than a fix.
