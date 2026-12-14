@@ -1839,8 +1839,8 @@ the node:
   defensible choice -- a reason is a sentence and the air is expensive -- but it is a choice about
   the REASON, not about the RESULT, and the result is missing too.
 
-**WHAT THIS COSTS.** Every refusal test in the suite asserts an ABSENCE: `test_13`'s `0xF0` item and
-`test_16`'s policy-bounded trigger both say "nothing reached the air", which is the honest
+**WHAT THIS COSTS.** Every refusal test in the suite asserts an ABSENCE: `test_23@`'s `0xF0` item and
+`test_26@`'s policy-bounded trigger both say "nothing reached the air", which is the honest
 assertion available and is strictly weaker than the claim. An absence cannot distinguish *refused*
 from *never arrived*, *arrived and crashed*, or *arrived at a node that was asleep* -- and on a
 duty-cycled node the last of those is the common case. So the one failure mode an operator most
@@ -2089,7 +2089,7 @@ tidiness rather than a defect now. It is **I.10's shape again**: the platform ca
 see and cannot see the layer's.
 
 **THIS CLOSES AN OPEN TEST FINDING THAT HAD THE WRONG SUSPECT.** `iotdata-testing/doc/node.md`
-finding 47, from 2026-12-04: "the relay STOPPED RECEIVING part-way through `test_12_diagnostics.sh`
+finding 47, from 2026-12-04: "the relay STOPPED RECEIVING part-way through `test_22@_diagnostics.sh`
 and three items failed as if the code were broken", with `reports=4604 reports_failed=3468`, and
 "strongest correlate is flash write load". The flash load was a correlate OF the dump, not the cause
 -- and that entry's own numbers are **75% refused**, the same ratio measured independently on f1b
@@ -2408,7 +2408,7 @@ Eight platform functions increment a counter -- `iotdata_node_on_frame`, `_proce
 So this was never "two layers counting the same events, one verb". It is **one live set and one dead
 set**, and the relay's is the live one. `node stat` was ALWAYS reporting the only counters that
 exist on that node, and swapping it would have printed eight zeros forever and broken every suite
-reading a delta through `node_counters()` (test_03, test_15).
+reading a delta through `node_counters()` (test_13@, test_25@).
 
 **AND THAT MAKES I.28 A REAL DEFECT, NOT A WRONG CLAIM.** I.28 moved the relay's STATUS `refused` to
 the platform's counter, on the stated grounds that *"the platform's is the one the node layer
@@ -3065,9 +3065,9 @@ changing one copy fails the gate.
 
 **TESTED.** Host: `test_the_offers_policy_is_configurable` in `test_node_content_manifest.c`, which
 runs in both the dimensioned build and the two-row `_tight` one -- the build that caught a literal
-`3` in the test itself. Three mutations of the trim are each caught. Hardware: `test_28` pins the
+`3` in the test itself. Three mutations of the trim are each caught. Hardware: `test_38@` pins the
 four rows at their ids, types and bounds and that none of them needs a reboot;
-`test_33_content_manifest_offers_policy` proves the seam -- that a non-default policy reaches the
+`test_43@_content_manifest_offers_policy` proves the seam -- that a non-default policy reaches the
 module and is reported, and that a cap narrowed below what a relay is already holding brings the
 table down on the next tick with the eviction counted. Both green on the bench, first run.
 
@@ -3582,7 +3582,7 @@ nobody asserted that the recovery had happened rather than been unnecessary.
 
 **SO THE LOSS IS CAUSED, AIMED, AND COUNTED.** The counting is not bookkeeping: `dropped` beside
 `seen` on every rule is what separates "the transfer survived loss" from "there was no loss", and
-without it each item in test_35 would silently become a second copy of test_30 wearing a different
+without it each item in test_45@ would silently become a second copy of test_40@ wearing a different
 name. This is P.11 -- validate the instrument against a known input -- in the form it is most likely
 to take on this system.
 
@@ -3769,7 +3769,7 @@ with a number attached.
 
 rung-ng-2's first real find, and the one cross-feature interaction nothing tested: revocation was
 proved against a node that HOLDS an object (test_a_replaced_offer_destroys_what_was_pulled, and bench
-test_22), and a node MID-TRANSFER is a different state -- an insert OPEN, bytes in a scratch under no
+test_32@), and a node MID-TRANSFER is a different state -- an insert OPEN, bytes in a scratch under no
 id, and a transfer holding its own copy of the promised size and hash. Three pieces of state where
 the revoke path knew about one.
 
@@ -3811,7 +3811,7 @@ corrected before it left the bench, which is the only reason it is written down 
 Host item `test_a_revoke_lands_while_the_bytes_are_still_coming` in test_node_content_lifecycle.c,
 mutation-proved (removing the abort fails it in 5 places). **Host and not bench by choice**: landing a
 revocation inside a live transfer's window needs timing a bench cannot hold still, while the host bus
-makes the state exact. test_22 already covers revoke-over-air for a completed holding.
+makes the state exact. test_32@ already covers revoke-over-air for a completed holding.
 
 ## I.49 The console's argv was SHORTER than the longest command it had to carry, and the parser guessed at what was left -- **FIXED 2026-12-12**
 
@@ -5170,3 +5170,249 @@ before any change to the constant.
 **NOT A DECISION FOR TODAY**, by Matt's own sequencing (2026-12-13: *"we'll do a focused exercise on
 that when we get up to it"*). What this entry is for is that the measurements above were taken while
 the bench was warm and would otherwise have to be taken again.
+
+## I.63 A SENSOR has no door for its own diagnostics, and a build-time knob is standing in
+
+**OPEN -- needs a decision on two wire codes. 2026-12-13.**
+
+`diag offline` and `diag trace` (iotdata_node_offline.h, iotdata_node_trace.h) were built today for
+the transfer hunt. A relay takes them at its console; a gateway takes them on its ctrl channel as
+`diag-drop` does. **A SENSOR HAS NEITHER**, and a sensor is the class the hunt is about.
+
+**WHAT IS STANDING IN:** `TRACE_FROM_BOOT=1`, a build-time knob set in the gitignored
+`Makefile.<host>.defs` beside `NO_SLEEP_DEEP`. It works, and it is the wrong shape for anything but
+a bench: tracing starts at boot and cannot be stopped, so the only way to answer "trace this sensor
+for the next five minutes" is a reflash. There is no remote door at all for `offline`.
+
+**BOTH PASS THIS PROTOCOL'S OWN TEST FOR A REAL VERB** -- the one written at the retired cart window
+(I.18/I.6): *a verb no second implementation could be expected to have is not a protocol verb*.
+Every class transmits, so every class can be told to stop; every class has the frame hooks, so every
+class can trace. Both are already implemented on more than one class today.
+
+**THE CONCRETE PROPOSAL:** two NODE actions, which is the subject whose verbs are about the node's
+own participation rather than a subsystem's (REBOOT/RESET/ROLLBACK, and the tables numbered on from
+them). NODE actions run 0x00-0x06 with no gaps, so:
+- `IOTDATA_NODE_ACTION_NODE_OFFLINE 0x07` -- args: u16 seconds. **Zero means online.** No
+  indefinite form over the air, for the reason already built into the module: a silenced sensor
+  stops advertising its receive window, a gateway holds down frames until it hears one advertised,
+  so nothing could ever deliver the command that undid it. The timer is the only way back.
+- `IOTDATA_NODE_ACTION_NODE_TRACE 0x08` -- args: u8 0=off 1=on, following
+  `DIAG_BBOX_ENABLE`'s shape (one code, the value is the word) rather than spending two.
+
+**WHY IT IS NOT ALREADY DONE:** a new action code is permanent and wire-visible, and the one-way
+door above is a safety property rather than a convenience, so it wants Matt's eye before it ships
+rather than after. The build-time knob covers the bench until then. **Remove `TRACE_FROM_BOOT` from
+`Makefile.iotdata-master.defs` when this lands** -- a field node must never trace from boot.
+
+**FOUND ALONGSIDE:** the RECORDER block's note read *"0x03 IS FREE"* while `DIAG_INJECT` occupied
+0x03 -- a wire-visible header claiming a live code was unused, which is how two verbs come to share
+a number. Corrected the same day; the next free recorder code is 0x04.
+
+## I.64
+
+**TWO FRAMES CAN ARRIVE AS ONE READ, AND THE SECOND ONE SILENTLY DISAPPEARS.**
+
+**MEASURED 2026-12-14**, on the first size sweep the new radio-layer instrument ever ran -- before
+the suite that was meant to look for this had been written. The relay sent three 240-byte probe
+frames at the gateway, 400ms apart. Twenty-one of twenty-one probes arrived. But one of them arrived
+as **252 bytes**:
+
+    D device-e22900t22: read: 252 bytes, rssi=-29 dBm
+    D 0000: 00 01 FF FF 40 10 E9 0F 1B 00 02 27 2E 35 3C 43   <- station 001, sequence FFFF (DOWN)
+      ...                                                        probe header F1B/#2, fill i*7+11
+    D 00F0: E4 FF 1B 37 47 00 01 01 10 01 00 96                <- 12 bytes, pattern BROKEN
+    I trace: RX for 001 252b -29dBm discriminator(233)
+    I exec: ECHO to=001 var=0 len=252
+
+The probe is 240 bytes (233-byte value + 7 bytes of header and TLV, which every other size in the
+sweep confirms). The trailing twelve bytes are a **second frame**, appended to the first by the
+read, and the fill pattern stops exactly at offset 0xF0 which is where the probe ends.
+
+**THE PROTOCOL ACCEPTED IT WITHOUT A MURMUR.** `iotdata_decode` bounds its walk by the TLV's own
+length, so the trailing bytes are simply not looked at: the frame decoded correctly, the trace
+printed a normal line, and the node acted on the first frame exactly as it should. **The second
+frame was lost -- never decoded, never counted, and nothing anywhere recorded that bytes had been
+discarded.** If it was a mesh ACK, a delivery went unacknowledged; if it was a command, it was never
+received; and in both cases the sender's own counters say it was transmitted successfully.
+
+**THIS IS THE MIRROR OF THE 119-BYTE TEAR** (solved 2026-12-10). That was ONE frame split across TWO
+reads; this is TWO frames merged into ONE. Both come from the same place: `lora_read()` ends a read
+when `_LORA_RX_GAP_MS` elapses between bytes, so a frame that starts inside that gap is appended to
+its predecessor. The tear was found because it broke a transfer. **A merge breaks nothing visibly**
+-- which is why it has probably been happening all along.
+
+**THE DETECTION IS CHEAP AND BELONGS AT THE NODE, NOT THE DRIVER.** The driver is transport-level and
+must not parse iotdata. But a decoder already knows the frame's true length, so a read whose length
+exceeds the frame it contains has trailing bytes by definition. That is a counter -- call it a
+MERGED read -- and it is the only way this fault is ever visible. Without it, the sweep that found
+this would have reported `21 of 21` and been right.
+
+**OPEN -- the shape of the fix is a decision:**
+1. **Count it** (certain, cheap): a node that decodes a frame shorter than its read increments a
+   counter and says how many bytes were dropped. Makes the fault VISIBLE; fixes nothing.
+2. **Recover it** (correct, harder): hand the trailing bytes back through the decoder as a second
+   frame. A merged pair is two valid frames; nothing is corrupt, only concatenated. This is the
+   right answer if merges are common.
+3. **Prevent it** (driver-level): shrink `_LORA_RX_GAP_MS` so a following frame cannot land inside
+   the gap. The 119-byte tear was the cost of this gap being too SHORT relative to the module's
+   pacing, so this trades one fault for the other and needs the pacing sweep (tier 2) first.
+
+**DO NOT PICK ONE WITHOUT MEASURING THE RATE.** One merge in twenty-one frames at 400ms spacing is
+either a serious finding or a bench artefact of two nodes sitting 20cm apart, and the two call for
+different answers. The rate at realistic spacing is tier 2's job, and this issue is the reason that
+tier now has a specific question to answer rather than a general one.
+
+**Evidence:** `/opt/iotdata/src` tree 202612140820, gateway journal 2026-12-14 08:28:52, sweep log in
+the session scratchpad. Relay TX side was not traced for this frame -- the relay's driver refuses any
+write over `LORA_PACKET_SIZE_MAX` (240), and the burst's own unit test pins a 240-byte ask to a
+240-byte frame, so the extra bytes were added at or after transmission rather than by the sender.
+
+### REPRODUCED BY test_01, AND THE RATE IS NOT NEGLIGIBLE (2026-12-14 09:53)
+
+The radio-layer suite's first real run failed on exactly this, twice in one pass:
+
+    FAIL  and the gateway decoded every one of them    expected '21', got '19'
+    FAIL  the gateway, which never sleeps, heard every one    expected '20', got '18'
+
+and the gateway's own size histogram for the sweep names the cause without ambiguity:
+
+    3 15b   3 32b   3 64b   3 119b   3 120b   3 206b   2 240b   1 256b
+
+**256 BYTES IS NOT A SIZE ANYONE CAN SEND** -- the driver refuses a write over 240 -- and `240b`
+shows two where three went out. 240 + 16 = 256. The dump confirms it:
+
+    read: 256 bytes, rssi=-136 dBm
+    0000: 00 01 FF FF 40 10 E9 0F 1B 00 02 27 2E 35 3C 43   <- the 240b probe, F1B index 2
+    [00F0] E6 01 53 C0 F6 49 70 D5 B4 00 00 00 20 00 08 00  <- 16 foreign bytes, pattern broken
+
+**SO THE TEST IS CORRECTLY RED AND THE DEFECT IS REAL.** Two frames entered the receiver and one
+came out. This is not a counting artefact: the second frame is never decoded, never counted, and
+nothing records that it existed.
+
+**THE MERGES CLUSTER ON THE LARGEST FRAMES.** Three occurrences now -- 252b (240+12) on 2026-12-14
+08:28, 256b (240+16) at 09:53, and the 240b slot short by one in both. That is physically what one
+would expect: a 240-byte frame occupies the most air time, so the chance that the next frame begins
+inside the inter-byte gap that ends the read is highest there. **It also means every measurement this
+tree makes with maximum-size frames is affected**, which includes content transfer.
+
+**AND A MERGED READ CARRIES A NONSENSE RSSI** -- `-136 dBm`, far below any real sensitivity floor.
+That is a NEW and separable observation with a consequence: `_lora_rx_rssi_floor` counts exactly this
+condition, so **some of what has been read as "weak signal" may be merges**. The 2026-12-14 pre-move
+baseline attributed sensor2's 31-in-182 floor rate to cross-polarisation; if merges also floor the
+RSSI byte, that attribution is partly wrong. **NOT ESTABLISHED** -- it needs the floor events and the
+oversize reads counted together over one window, which is a cheap measurement nobody has made.
+
+### AND IT DID NOT REPRODUCE IN test_02, WHICH NARROWS IT USEFULLY (2026-12-14 10:04)
+
+The stress suite sent **ten 240-byte frames at 400ms** -- the same size and pacing as the leg of
+test_01 that merged -- and all ten decoded with their full `discriminator(233)`. The overload item
+sent thirty more at an impossible rate: 27 transmitted, 3 refused, and the gateway decoded exactly
+27. **No merge in either.**
+
+So the merge is PROBABILISTIC AND NEEDS A SECOND TRANSMITTER. A relay cannot merge its own frames
+with each other -- it is not transmitting while it transmits -- so the trailing bytes always come
+from somebody else. The 16 bytes in the 256b read are another node's frame, and the likely candidate
+on this bench is a mesh ACK. That gives a sharper rule than "it happens on big frames":
+
+**merge probability rises with (background traffic density) x (frame air time)**
+
+which is why test_01 -- a size sweep running while two sensors report and the mesh beacons -- finds
+it, and test_02's tight burst of one node's own frames does not. **It also predicts that the soak,
+which puts two transmitters on the air deliberately, should find it most often of the three.**
+
+**AND IT MEANS A QUIET BENCH CANNOT CLEAR THIS.** A test that passes while nothing else is talking
+says nothing about a field node sharing a channel, which is the condition the fleet actually runs in.
+
+### FIXED 2026-12-14 BY CAPPING THE READ, AND NOT BY ANY OF THE THREE OPTIONS BELOW
+
+**Matt's objection killed option 2 as written**, and it is the objection that matters: *"I am not
+sure it works on nodes where the variant map is not known: it has no idea what the variant map means
+for the actual data inside the frame. even sensors can't do it properly if they are snarfing other
+sensor frames with unknown variants to try and cherry pick content TLV."*
+
+He is right. The decode-based split needs to know where frame one ENDS, and the fields precede the
+TLVs: you cannot skip them without the variant's layout. The host test that "proved" option 2
+feasible used a frame whose variant the decoder already knew -- so it proved the easy half and said
+nothing about the case that matters. A node handed an unfamiliar variant cannot compute the boundary
+at all.
+
+**THE FIX IS THE ONE PIECE OF KNOWLEDGE EVERY NODE HAS WITHOUT PARSING ANYTHING: the protocol
+maximum.** 240 bytes is what a frame can be, for every variant that exists or ever will. So
+`lora_read` now stops there instead of at the caller's buffer size:
+
+    size_t cap = (size_t)_LORA_CONFIG(packet_size) + 1u;   /* +1: the module's appended RSSI byte */
+    if (cap > max) cap = max;
+    while (total < cap && hw_uart_read(...) > 0) total++;
+
+`hw_uart_read` takes one byte at a time from the UART's own buffer, so stopping early leaves the
+remainder queued and the NEXT read collects it as the separate frame it always was. No decode, no
+variant knowledge, three lines.
+
+**+1 FOR THE RSSI BYTE, and getting that wrong would have been a new bug for an old one.** The module
+appends an RSSI byte which `total -= 1` strips, so the RAW read is frame + rssi. A cap of 240 would
+have taken a maximum-size frame's last byte for its RSSI and handed up 239. This also corrects the
+arithmetic in the entries above: the 256-byte figure is the frame length AFTER the strip, so the raw
+read was 257 = 240 + rssi + 15 + rssi.
+
+**A COUNTER CAME WITH IT**, `capped`, reported by `diag radio` beside `fragments` and `tails`. It
+counts exactly the condition that used to be a silent merge, which makes the rate measurable for the
+first time -- and that was option 1's entire value, obtained for three more lines.
+
+**WHAT IS STILL BROKEN, AND IT IS NOT SMALL: two SMALL frames still merge.** The cap only separates
+frames when the first one reaches the maximum. A 64-byte frame followed inside the gap by another
+64-byte frame is 130 raw bytes, under the cap, delivered as one -- and the second is lost exactly as
+before. Nothing in the length distinguishes that from a legitimate 129-byte frame.
+
+**WHICH IS THE HONEST ARGUMENT FOR A LENGTH BYTE**, and Matt named it himself: *"it's not an
+unreasonable argument for the protocol having a length byte. I really resisted that, but I can see
+some reason for it in cases where it's not easy to detect a frame boundary."* **NOT DECIDED HERE.** A
+length byte costs one byte on every frame forever and is the kind of change this protocol should make
+once, deliberately, with the alternatives written down -- not as a bug fix.
+
+**AND THE "IT ONLY HAPPENS ON BIG FRAMES" CLAIM NEEDS A CAVEAT I DID NOT GIVE IT.** All three
+observed merges involved a 240-byte frame, and I presented that as a property of merges. The merge
+condition is "another frame begins within `_LORA_RX_GAP_MS` of this one ending", which has nothing to
+do with the first frame's size. In a sweep of KNOWN sizes a small merge would show up as an
+unexpected length and would have been caught -- so the observation is real for those runs -- but
+three samples is three samples, and the cap's new `capped` counter is the instrument that can
+actually settle it.
+
+### THE SUB-CAP CASE CANNOT BE FORCED FROM ONE SENDER, AND THE ARITHMETIC SAYS WHY (2026-12-14)
+
+The plan for a system test was to send two small frames back to back and watch them merge. It does
+not work, and the reason is structural rather than a matter of trying harder.
+
+**MEASURED TWICE.** `diag send frame 001 15 2 0` -- two 15-byte frames, no spacing -- arrived at the
+gateway as **two separate 15-byte reads**, both before and after the burst was changed to hand both
+frames to the radio in a single pass without returning to the application loop. The timestamps say
+it plainly: `12:36:59.377` and `12:36:59.675`, **298ms apart**.
+
+**THE TRANSMIT GUARD IS EIGHT TIMES THE RECEIVE GAP.** `_LORA_TX_GUARD_USB_MS` is 400ms and
+`_LORA_RX_GAP_MS` is 50ms. A sender physically cannot place its own frames close enough together to
+be merged at the far end, whatever the software asks for -- the guard that stops a module being
+handed a frame while it is still radiating the last one also guarantees its frames arrive apart.
+
+**SO A MERGE NEEDS TWO SENDERS, which is exactly what the evidence always said** and what I failed to
+read: all three observed merges happened while other nodes were talking, and test_02 -- one sender,
+quiet channel, ten maximum-size frames back to back -- has never produced one. Two independent
+senders cannot be timed to tens of milliseconds from a test host over ssh and MQTT.
+
+**THEREFORE THE SYSTEM HALF MUST BE OPPORTUNISTIC, NOT PROVOCATIVE.** It cannot assert that a merge
+occurs; it can assert that **when one occurs, it is counted and nothing is lost** -- which needs the
+consumer-side split to count what it recovers. The soak is where that assertion belongs, because two
+deliberate transmitters is the only configuration in the tree that reproduces the condition at all,
+and even there only by luck.
+
+**AND THIS IS WHY THE UNIT SUITE IS THE PRIMARY ONE HERE** (test_node_frames.c). A condition that
+cannot be provoked cannot be covered by a hardware test, and enumerating the cases -- a pair, a
+triple, junk, an extent past its buffer, a zero extent that would spin a receive loop for ever -- is
+something only the host can do. The system half proves the recovery is wired up; the unit half proves
+it is right.
+
+### THE THREE OPTIONS AS THEY STOOD (kept: the reasoning is why the cap won)
+
+**THIS STRENGTHENS OPTION 2 (recover the trailing bytes).** Option 1 (count it) would turn the two
+failures above into a reported number and still lose the frames. Option 3 (shrink the gap) trades
+this against the 119-byte tear. Option 2 is the only one that stops losing data, and the dumps show
+why it is tractable: the trailing bytes are a WHOLE frame at a known offset, not corruption -- the
+first frame's own length says exactly where the second begins.
