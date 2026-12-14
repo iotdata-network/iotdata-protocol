@@ -5377,6 +5377,68 @@ unexpected length and would have been caught -- so the observation is real for t
 three samples is three samples, and the cap's new `capped` counter is the instrument that can
 actually settle it.
 
+### THE SPLIT-BY-DECODE ATTEMPT WAS BACKED OUT (2026-12-14), AND WHY
+
+A consumer-side `iotdata_node_frame_extent()` -- decode the buffer, read `packed_bytes`, keep the
+tail -- was built, unit-tested, wired into the gateway and the sensor template, gated green, and then
+**removed in full at Matt's direction**. The objection is correct and is not about style:
+
+> *"the node_frame_extent decodes the frame, and then we decode it again later. it's double decoding.
+> that's all the wrong approach. it's inefficient for an embedded system which needs to be smarter:
+> it needs to process the frame AS it needs to process it for whatever purpose, and in that, it
+> effectively needs to send back the bytes that were determined to be extra."*
+
+Measuring and then decoding walks the same bits twice, and on a part where `iotdata_decoder_t` is
+2576 bytes against a 1024-byte stack budget, the measurement also had to keep a static decoder whose
+only consumed output was one `size_t`. The work is already being done by the consumer; the leftover
+should fall out of the pass that was happening anyway.
+
+**THE DIRECTION INSTEAD (Matt's, 2026-12-14, unbuilt).** The final consumers -- `node_on_packet` and
+`process_mesh_packet` -- return how much they consumed; the reading layer moves the leftover to the
+front of the buffer and the next read fills in behind it. One walk, and the knowledge of where the
+frame ended stays with the code that had to find out anyway.
+
+### WHAT THE DESIGN HAS TO CONTEND WITH, ESTABLISHED WHILE BACKING THE CHANGE OUT
+
+**(a) A VARIANT-BLIND CONSUMER CANNOT ALWAYS FIND THE SEAM, AND THE GATEWAY IS HEADING FOR BLIND.**
+The gateway has variant maps compiled today, but *"it shouldn't and it ultimately wont"* -- so the
+design cannot assume them. A frame forwarded to MQTT, or relayed as mesh, is not decodable by a node
+that does not carry its variant: the data fields precede the TLVs and their widths come from the map.
+The relay is in the same position. A sensor can decode what is addressed to it and not much else.
+
+**(b) BUT A TLV-ONLY FRAME IS WALKABLE BY ANYBODY, AND THAT IS THE USEFUL CASE.** Matt's point:
+*"if the presence map only indicates TLVs, anywhere, then yes it's fully decodable globally. but if
+it indicates a variant field is present, it can't"* -- and *"most opportunistically snarfed content
+chunks will be decodable because they are in a frame with no variant field present"*. Confirmed
+against the header: `IOTDATA_PRES_TLV` is bit 6, `IOTDATA_PRES_EXT` bit 7, so the data-field bits are
+the low 6 of pres0 and the low 7 of each of up to `IOTDATA_PRES_MAXIMUM` = 4 extension bytes. The
+test is `(pres[0] & 0x3F) == 0` and `(pres[n] & 0x7F) == 0` -- at most four bytes read straight after
+the header, no map, no field widths, no decode. That is the "may I find the seam?" question, and a
+blind gateway can answer it.
+
+**(c) THE LIBRARY ALREADY DOES THIS -- IN THE BRANCH NOTHING COMPILES.** `iotdata.c:1009-1018`, under
+`IOTDATA_VARIANT_MAPS_NOT_INSTALLED`, applies exactly that test: refuse a frame carrying data fields,
+otherwise walk the TLVs. The branch every app compiles (`iotdata.c:1020-1021`) is **stricter**:
+`if (!vdef) return IOTDATA_ERR_HDR_VARIANT_UNKNOWN;` -- it refuses an unknown variant *before* asking
+whether the frame carries any data fields at all. So today a content chunk from an unfamiliar variant
+is **refused by a node with maps and accepted by a node without them**, which is backwards for where
+the gateway is going. The code below already tolerates it: line 1023 is
+`const int slot_count = !vdef ? 0 : (...)`, so the field loop is skipped for a NULL vdef and the TLV
+walk proceeds. The early return is the only thing in the way.
+
+**(d) THERE ARE FIVE CALL SITES, NOT TWO, AND TWO OF THEM ARE INNER FRAMES.** In the gateway,
+`process_packet` reaches the consumers from three mutually exclusive outer branches (exec.h lines
+438, 476, 506) -- so an unconsumed count has to agree across all three -- and `process_mesh_forward`
+calls both consumers again on `fw.inner_packet` (lines 205, 212), a frame extracted from inside a
+mesh envelope. Leftover there means leftover *within the envelope*, not in the radio read, and must
+not be pushed back to the reading layer.
+
+**(e) THE RSSI IS MISATTRIBUTED TODAY AND ANY FIX INHERITS THIS.** A merged read is
+`[f1][rssi1][f2][rssi2]` and the driver strips only the last byte -- so whatever consumes the first
+frame is handed the **second** frame's signal strength, and the byte at the seam, which is the first
+frame's own, sits inside what the consumer thinks is payload. Worth folding into the design rather
+than discovering later.
+
 ### THE SUB-CAP CASE CANNOT BE FORCED FROM ONE SENDER, AND THE ARITHMETIC SAYS WHY (2026-12-14)
 
 The plan for a system test was to send two small frames back to back and watch them merge. It does
