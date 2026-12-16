@@ -141,10 +141,10 @@ and can be carried out as floating-point or integer-only.
 An iotdata packet consists of the following sections, in order:
 
 ```text
-+--------+------------+-------------+------------+
-| Header | Presence   | Data Fields | TLV Fields |
-| 32 bits| 8 to 32 b. | variable    | optional   |
-+--------+------------+-------------+------------+
++--------+------------+------------+-------------+
+| Header | Presence   | TLV Fields | Data Fields |
+| 32 bits| 8 to 32 b. | optional   | variable    |
++--------+------------+------------+-------------+
 ```
 
 All sections are packed as a continuous bit stream with no alignment gaps
@@ -154,14 +154,14 @@ between them.
   sequence number.
 
 - **Presence** (8 to 32 bits): Always present. One to four presence bytes
-  chained via extension bits indicate which data fields follow. data fields and
-  TLV data follow.
+  chained via extension bits indicate which TLV and data fields follow.
+
+- **TLV fields** (variable, optional): Zero or more type-length-value data
+  entries. These come FIRST, immediately after the presence bytes, so that a
+  receiver with no variant map for this sender can still read them.
 
 - **Data fields** (variable): Zero or more sensor data fields, packed in the
   order defined by the variant's field table.
-
-- **TLV fields** (variable, optional): Zero or more type-length-value data
-  entries.
 
 The minimum valid packet is 5 bytes (header + one presence byte with no fields
 set), though such a packet carries no sensor data and serves only as a
@@ -219,8 +219,9 @@ follows.
   If clear, no further presence bytes exist.
 
 - **TLV** (bit 6): TLV data flag. If set, one or more TLV entries (Section 9)
-  follow after all data fields. Builds excluding TLV might use this as a Data
-  field, but this is not contemplated in this version of the protocol.
+  follow immediately after the presence bytes, BEFORE any data field. Builds
+  excluding TLV might use this as a Data field, but this is not contemplated in
+  this version of the protocol.
 
 - **S0-S5** (bits 5-0): Data fields 0 through 5. Each bit, when set, indicates
   that the corresponding field (as defined by the variant's field table) is
@@ -272,10 +273,24 @@ most frequently updated fields.
 
 ### Field Ordering
 
-Data fields are packed in strict field order. First, all set fields from
-Presence Byte 0 are packed in order S0, S1, ..., S5. Then, if Presence Byte 1 is
-present, fields S6 through S12 are packed. The TLV section (if present) always
-comes last, after all data fields.
+The TLV section (if present) always comes FIRST, immediately after the presence
+bytes. Data fields follow it, packed in strict field order: all set fields from
+Presence Byte 0 in order S0, S1, ..., S5, then, if Presence Byte 1 is present,
+fields S6 through S12, and so on.
+
+TLVs lead because the presence chain and the TLV entries are both
+self-delimiting -- the chain through its extension bits, an entry through its
+length and MORE bit -- while a data field's width is known only from the
+variant's field table. A receiver that does not hold the sender's variant map
+can therefore read every TLV in a packet and skip the rest, which is what lets
+an intermediate node act on management data (a RECEIVE advertisement, for
+instance) that it is merely carrying. With the data fields in front, the same
+node could not find the TLVs at all.
+
+> **This ordering changed on 2026-12-16 and it is a BREAKING CHANGE.** The two
+> orders are not distinguishable on the wire: a reader expecting the old order
+> will parse a new-order packet as garbage and vice versa, with no error. Both
+> ends of a link must be updated together.
 
 The meaning of each field position — which sensor field type it represents — is
 determined entirely by the variant table (Section 7).
@@ -1250,8 +1265,11 @@ metadata. It is present only when the TLV bit (bit 6 of Presence Byte 0) is set.
 By preference, it should not be used for sensor data per se: such data should
 have a designated field type.
 
-The TLV section begins immediately after the last data field, at whatever bit
-offset that field ended. There is no alignment padding.
+The TLV section begins immediately after the presence bytes, and therefore at a
+byte boundary. The data fields follow it, at whatever bit offset the last TLV
+entry ended; there is no alignment padding anywhere in the packet. See Section 6,
+Field Ordering, for why the TLVs lead and for the compatibility break this
+represents.
 
 ### 9.1. TLV Header
 

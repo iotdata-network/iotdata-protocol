@@ -1,0 +1,212 @@
+
+THE IOTDATA NODE PROTOCOL
+
+This document describes and specifies the iotdata node protocol, which is an optional extension to the iotdata protocol that brings standardised operational observability and controllability to nodes that employ
+iotdata for transmissions, whether sensors, relays, gateways, or otherwise. This document describes the protocol's rationale, architecture and reference implementation; after which it specifies the protocol's elements.
+
+
+RATIONALE
+
+The iotdata protocol is primarily for encoding and coalescing data for transmission in constrained systems. It focuses on efficiency of bits in places where power, compute and communication are highly constrained, and
+lives by the moniker that 'every bit earns its place'. It is oriented to systems with predominantly one-way transmissions over low-power wide-area networks where loss is expected but frame integrity is provided. It
+includes addressability as it envisages deployments with large numbers of devices that need to be uniquely identifiable. The iotdata protocol is fully operable as specified, however many low-power wide-area network
+environments are characterised by high geographic dispersal and structural or temporal path loss, and for this, the iotdata mesh protocol has also been specified. The iotdata mesh protocol adds transparent shortest-path
+semi-flooding meshing that can simply be "dropped in": it is transparent to endpoints, and endpoints require no change to participate in it. The reference implementation for iotdata includes a gateway component that
+bridges traffic to/from MQTT for its transmission and use over fixed networks, be they private or public. With these foundations, one can use iotdata for simple point to point transmission for single or multiple devices,
+or more complex distributed environments with multi-hop meshing and multiple fixed network ingress points. The protocol is exceptionally simple but supports complex needs of geographically distributed constrained
+environments. The content transported in the protocol is purposely open and extensible.
+
+What the base protocol does not carry is any standardised way to ask a node what it is, to learn how it is faring, or to tell it to behave differently. Deployments that need those things invent them, and invent them
+differently each time, so the tooling that manages one fleet is of no use to the next, and a node's manageability ends up as a property of whoever built it rather than of the protocol it speaks.
+
+The iotdata node protocol brings that operational observability and controllability. It is designed to be simple and scalable, inherently supporting vendor and application extensibility. The node protocol only demands
+ownership of space in the iotdata protocol's TLV type space, within which the node protocol transfers its messages. These TLVs are opaque to the iotdata protocol and may be piggybacked on frames otherwise carrying sensor
+data. The protocol gives a way for nodes to provide version and status information, carry out node and application config and control, and transfer content, including over-the-air updates. The reference implementation for
+the node protocol, being the node platform, provides much of the operating process for the node, leaving the application only having to provide relatively simple hooks, such as for cyclic sensor data. A control tool
+shipped alongside the reference gateway can actuate and process the protocol through an MQTT interface, which that gateway bridges to the over-the-air connection.
+
+The iotdata base protocol provides encoding. The iotdata mesh protocol scales deployments. The iotdata node protocol adds manageability.
+
+
+ARCHITECTURE
+
+The node protocol specifies a set of NODE-TLVs that are the basis for the protocol. The way they are sent, and the contents of them, are the enactment of the protocol.
+
+The iotdata protocol contains a mandatory TLV (Type-Length-Value) encoding format, which is a variable length record with a 1-bit format, 6-bit type, 1-bit "more" flag, and 8-bit length. The format element may be either
+raw (8 bit data) or packed 6-bit strings, the latter saving a quarter of the bits for text drawn from an alphanumeric alphabet. The type element is vendor and application specific, save for a reserved meaning for the
+all-bits type (i.e. 0x3F) that indicates that the TLV encoded with it is only a PARTIAL TLV, and further are expected to follow: this allows oversized values to be distributed across frames with an indication of that being
+the case, and the ordering is implied by the iotdata sequence number of the frame. The more element indicates that further TLVs follow in this frame, noting that iotdata frames do not carry a length field, and the presence
+byte can only signify the presence of a TLV and not the number of them. The iotdata protocol also defines, but does not mandate, that the value element may use a KVR encoding format, which is a key-value record: an 8-bit key, an
+8-bit length, and then that many bytes of value, repeated. That length is what makes a KVR walkable by a reader that knows none of the keys in it, exactly as the more flag makes a run of TLVs walkable by a reader that
+knows none of the types. TLVs themselves are therefore always parsable regardless of implementation, even where their contents are implementation specific. KVR encoding is only applicable to the raw format.
+
+TLVs are placed first in a frame, immediately after the presence bytes and ahead of any encoded variant fields. This is what makes a NODE-TLV legible to a system that is merely carrying it: the presence bytes are
+self-delimiting through their extension chain and a TLV states its own length, whereas the width of a variant field is known only from the sender's variant map. A relay that holds no map for a sensor can therefore still
+read, and act upon, that sensor's NODE-TLVs. (The ordering is a break with deployments predating this version, and the two orders are indistinguishable on the wire, so a deployment moves both ends together.)
+
+The node protocol takes ownership of the lower-half of the TLV 6-bit address space, namely 0x00 to 0x1F inclusively: the upper-half is left to the application. Eleven NODE-TLVs currently exist, numbered contiguously from
+0x00, and nine of them encode using the RAW format with KVR. VERSION carries node versioning information, such as firmware, hardware and software. VARIANT carries node variant map and field information. STATUS carries
+operating status, such as start time, uptime, and resource usage. DIAGNOSTICS carries diagnostic records. SETTINGS and REQUEST are config and control as it pertains to the node protocol itself, including those relevant to
+NODE-TLVs. By symmetry, CONFIG and CONTROL are containers for the application's config and control. CONTENT carries available manifest data, or requests and responses for content during transfer processes. RECEIVE is used
+to advertise and manage a node's reception availability, which gives nodes control over receptivity in light of their resource constraints. Finally, DISCRIMINATOR is a special mechanism for declaring frame uniqueness. The
+node protocol does rely upon PARTIAL, which remains the base protocol's own, and whose 0x3F is the single deliberate exception to the halving of the type space: all-ones is this protocol's sentinel convention everywhere,
+and an implementer reaching for a type of their own was never going to choose it. KVR is used within each NODE-TLV apart from DISCRIMINATOR and CONTENT. DISCRIMINATOR has no specified content, and is typically a nonce or
+a timestamp of some sort. CONTENT has a specific format with a single header, after which may follow MANIFEST, RANGES or CHUNKS information. NODE-TLVs only claim the lower-bit range (0x00 - 0x7F) of the KVR key space, and
+leave the upper-bit range to the vendor/application. Recursive KVR is open to NODE-TLVs, as it is open to any
+TLV, and thus far only SETTINGS uses it: a key naming a class carries a value that is itself a KVR of that class's rows, headed by a marker that says which concrete form of the class those rows belong to.
+
+Direction matters, and the iotdata protocol spends no header bits on it. A frame's station field names the sender on the way up, which is the ordinary case, because iotdata is one-way telemetry and carries no destination. A
+downstream frame inverts that one field's meaning so that the station names the target instead, coupled with an all-1's sequence field: this is how a node comes to be addressable at all, without a destination field for which the fully-allocated 32-bit header has
+no room. Most NODE-TLVs travel in only one of those directions and the protocol states which, because a type arriving from the wrong direction is a fault worth naming rather than a message worth guessing at. A downstream
+frame is deduplicated by its content, since a sequence number spent on signalling direction cannot also distinguish one command from the next; and because a constrained node is not always listening, a relay or gateway may
+hold a downstream frame and deliver it when the target's advertised window opens.
+
+Three rules govern how any NODE-TLV is asked for and answered, and they hold across every type. An unqualified request means the full key set, and a qualified request means the keys it names; what then becomes of those
+keys is the type's own business, which for a report is to send their values, for a mutable type is to assign and then return the result, and for a container of commands is to actuate them. A response is never an
+acknowledgement: it is what is now true, whatever was asked for, so a write that was refused, clamped or only partly applied comes back as the values the node actually holds, and a manager that wants to know what happened
+compares them with what it sent; what such a response does not carry is a reason, which is a known omission rather than an oversight. And a reader ignores what it does not understand: an unknown key, type or subject is
+skipped rather than treated as a fault, which is what allows a fleet of mixed builds to interoperate. The one place that last rule is deliberately reversed is a nested KVR's form marker, where skipping an unreadable
+marker would not lose a single record but would silently misattribute every record after it.
+
+When a node starts (from cold or warm boot) it sends certain NODE-TLVs at startup, with some dithering to offset deployment wide flooding. They must contain the mandatory fields specified, but they may contain others.
+SETTINGS allows multiple schedules to be specified for every NODE-TLV, including at-startup (that the NODE-TLV is sent at boot), on-period (... upon cyclic time period specified in minutes), on-change (... upon change of the
+value of a specified key in that NODE-TLV, with a floor beneath it to guard against flapping), and on-event (... upon something happening that has no previous value to compare against, such as a record being written or a
+threshold crossed). A node that sleeps deeply treats each wake as a boot, so at-startup serves both. The factory defaults are deliberately thin: VERSION and VARIANT at-startup, with VARIANT narrowed to its field
+identifiers so that the boot burst stays inside one frame; STATUS on-period every six hours, and on-change narrowed to the single fact of its persistence health; RECEIVE on-period every six hours, where the period is how
+often its window opens and the rule's scope is how long it stays open, defaulting to a few seconds; and SETTINGS and CONFIG on-change, the latter scoped to the rows that a write actually touched. These are mandatory
+factory defaults, but may be updated by SETTINGS.
+
+While a node is operating, it acts upon SETTINGS to modify a NODE-TLV's schedule, or any other NODE-TLV configuration. For example, an operator may enable on-change for a specific STATUS fact so as to receive it on the change
+rather than when on the next period, and the operator may change the node's filtering table using other SETTINGS keys. Any REQUEST is also acted upon. A REQUEST's key is a subject rather than a field, and the subject's
+range says how to read what follows it: below 0x40 the subject is a report and the value is a selection of the keys wanted from it, while at 0x40 and above the subject is a subsystem and the value is a verb with its
+arguments, which can include forcibly rebooting or resetting the node. Above 0x80 the subject is the vendor's, as everywhere else. These are standardised in the node protocol when they are deemed as commonly and
+beneficially applicable to all nodes. Because REQUEST and CONTROL are themselves subjects, a node can be asked what it may be asked and what it may be told, and the answer in each case is a list of the very messages a
+manager could send, in the encoding they would take on the wire: a node is discoverable without documentation. The node should continuously update the properties associated with any NODE-TLV at a reasonable interval: this
+includes STATUS fields, amongst others.
+
+Configuration belonging to the protocol persists across a power cycle, and that is an obligation on the node rather than a convention of the implementation. A node whose station identifier cannot be changed and retained
+cannot be commissioned, or re-commissioned, in the field, and a manager forced to re-apply schedules after every restart is fighting the device rather than configuring it. The cost is small enough to demand: a station
+identifier is two bytes and a schedule entry a handful more. Memory that survives a reset but not a power cut does not satisfy this, and a power cut is exactly the case that commissioning cares about.
+
+The RECEIVE, VERSION, VARIANT, STATUS and DIAGNOSTICS NODE-TLVs are always emitted from a node: they are never processed by it, other than in a relay or gateway role where they are received and passed on. A node that is
+sent one names it as having arrived from the wrong direction rather than as something it did not understand, because those are different faults and only one of them says a manager is speaking an unfamiliar dialect.
+
+The VERSION NODE-TLV establishes the identity, capabilities and installed state of the node. It is used, for example, to determine whether a node has a certain type of radio, or storage, or sensors, or other capabilities,
+and it is used to determine hardware, firmware and application versions. These should be immutable until a node restarts (whereupon, say due to OTA, its firmware may change, or due to hardware changes, its capabilities may
+change).
+The VARIANT NODE-TLV establishes the variant maps and fields used by the node, or none if that may be the case, so as to map global identifiers to the variant and presence bits in the iotdata frames sent by that node. This
+may be used to discover node capabilities, or by gateways or intermediate systems, to parse frames from this node that would otherwise be un-parseable. A variant number is local to the node that sent it where a field
+identifier is global, and VARIANT is the translation between the two: it is what lets a decoder that was never built with this node's map read this node's telemetry.
+The STATUS NODE-TLV carries the node's dynamic state: how long it has been running and how long it has run across all boots, how many times and for what reason it has restarted, its supply, temperature and free memory, and
+how much of its life it spends awake rather than asleep. Beyond those scalars it carries tables, such as the peers it has heard and the stations it filters, and groups that only some nodes have at all, such as the mesh's
+state or the volume of content held. Because some forty keys is a finer unit than an operator usually wants, STATUS is the one subject carrying both a coarse scope over those groups and keys within them: a request may name
+the scope and then narrow further, while a schedule narrows by the scope alone. Its keys repeat where the thing they describe repeats, which is how a table of rows travels inside a record whose shape is otherwise fixed.
+
+Diagnostics are wide-ranging and bidirectional as a facility, though the DIAGNOSTICS NODE-TLV itself only travels upward and only carries records. What is controllable sits elsewhere, and deliberately so: the recorder is a
+subsystem in its own right, driven by REQUEST verbs that enable it, clear it, or ask it to dump, while the filters that decide which records it stores, and the bounds of that storage, are SETTINGS. Records can be dumped to
+the node's console (if it is attached to anything) and/or dumped over the air back to a requestor. Certain diagnostic actions, such as suspending the node's operation, or raw access to its radio, may be performed. In
+general, the diagnostic functionality is intended to be utilised for targeted problem solving over scoped and managed time scales. It is widely used in system testing, and it should be used to investigate issues with
+particular nodes, or in concert across nodes for deployment issues.
+
+The SETTINGS and REQUEST NODE-TLVs are config and control scoped to the node platform, and occupy for the protocol the positions that CONFIG and CONTROL occupy for the application. SETTINGS holds values and REQUEST carries
+questions and verbs, and that division is by what a thing is rather than by what it affects: assigning a value is not an action, so it belongs to a mutable type where it inherits the response-is-the-truth rule, whereas an
+action has no defined answer and a refused one would otherwise look exactly like a successful one. Between them they reach the node's identity, its schedules, its filtering policy, the parameters of the platform's own
+modules, and every verb the protocol defines.
+
+The CONFIG and CONTROL NODE-TLVs are vessel like in nature. The node protocol specifies their shape (a TLV) and their encoding (KVR) and provides the mechanisms (through SETTINGS and REQUEST) for certain synchronous and
+asynchronous behaviour, but otherwise the vendor/application defines the meanings of the keys, and can read/write and activate as needed to achieve operational functionality. Despite the opaque nature of the keys and
+values, the standardised envelope allows for simplified tooling and management. CONTROL's entire key space is the vendor/manufacturer's and nothing will ever be allocated in it here. CONFIG's lower space is offered rather
+than reserved: the node platform ships optional features that carry their own configuration (such as a radio driver, a battery, or the diagnostic cart) and a device adopting one inherits its rows, so it is recommended that
+the lower key space be left to those, which will never conflict, and the upper space customised.
+
+The RECEIVE NODE-TLV advertises and manages the node's reception availability: this is particularly because as a constrained system, the resource control needs to be generally under the node's control, therefore the node
+advertises its reception availability (when, and for how long, and for what materials). Because the advert rides on an ordinary telemetry frame, and because TLVs lead the payload, any relay or gateway in the path can read
+it without holding the sender's variant map: the schedule a node states is therefore acted upon by whichever system happens to be carrying it.
+
+The DISCRIMINATOR NODE-TLV has no format. It merely exists as a way to convey an arbitrary discrimination of a frame, such as a timestamp, or a nonce for uniqueness. As the protocol has deduplication mechanisms to protect
+against flooding or retransmits, the discriminator can be used to forcibly override that, and in particular for downwards transmissions to a station, which cannot use sequence numbers for arbitration. Nothing reads its
+value and nothing may: its entire effect is that the frame carrying it is no longer byte-identical to the one before it.
+
+The CONTENT NODE-TLV has its own format, and three kinds of content: MANIFEST, RANGES, and CHUNKS. The MANIFEST describes content that may be range-requested and chunk-delivered, and carries the name, length, lifetime,
+checksum, encoding, the identifier of a signature stream, and most important a CONTENT-IDENTIFIER. It states nothing about what the content IS, and that is deliberate: there are too many kinds of thing for a protocol to
+enumerate, so an application reads the name and decides for itself. The CONTENT-IDENTIFIER is deployment unique: its upper bits encode the originating station and its lower bits an arbitrary unique identifier within that
+station, so no station need coordinate with any other to mint one. Multiple MANIFESTS may be issued to correspond to the same content with different encoding (compression): each will have a unique content-id. Nodes
+desiring to obtain the content can do so within its lifetime by making RANGES requests for any range of byte chunks (32 bytes). The origin station, or any intermediate caching, may return CHUNKS to the node. MANIFESTs must
+always offer a signature content-id, allowing a node to request a tree of block hashes that allows the node to make confirmations of reception at smaller levels, and re-request chunks rather than rejecting an entire content
+at the end. The use of the signature stream is optional for a node, but is highly recommended for efficiency. Nodes may choose over what time period, and in what frequency or rate, and with what burstiness or size or
+arrangement of their requests for chunks; the reference implementation assembles on a high-water mark, so a hole stalls what follows it until it is filled. Nodes may opportunistically accept and use CHUNKS for the same
+content-id that are otherwise addressed to other nodes. This allows, for example, multiple nodes receiving an equivalent OTA to benefit from peer transmissions.
+
+The eleven, and the framing type they rely on, grouped by what kind of thing each one is rather than by number:
+
+  +======+===============+========+======+===========+================+=====+==================================================================================+
+  | id   | TLV           | enc    | dir  | kind      | role           | ask | key space, and how it breaks down                                                |
+  +======+===============+========+======+===========+================+=====+==================================================================================+
+  | 0x00 | RECEIVE       | kvr    | up   | observe   | advert         | yes | 0x00..0x03: duration_s, types, delay_s, kinds; 0x80+ proprietary                 |
+  | 0x01 | VERSION       | kvr    | up   | observe   | report/static  | yes | 0x00..0x05: hardware, firmware, software, serial, capabilities, image            |
+  | 0x02 | VARIANT       | kvr    | up   | observe   | report/static  | yes | key = [flavour:3][index:4]: 0x00 ids, 0x10 labels, 0x20 name; 0x0F = all         |
+  | 0x04 | STATUS        | kvr    | up   | observe   | report/dynamic | yes | 0x00..0x3F any node, 0x40..0x7F mesh, 0x80..0xFF prop; some keys repeat          |
+  | 0x06 | DIAGNOSTICS   | kvr    | up   | observe   | report/bulk    | yes | 0x00 type (which record set), 0x01 data (the records themselves)                 |
+  | 0x09 | SETTINGS      | kvr    | both | manage    | report+write   | yes | 0x00..0x3F node TLVs (4 used), 0x40..0x7F classes -> kvr [FORM][row], 0x80+ dev  |
+  | 0x0A | REQUEST       | kvr    | both | manage    | question+inv   | yes | key = SUBJECT: <0x40 report (value = selection), >=0x40 subsystem [action][args] |
+  | 0x05 | CONFIG        | kvr    | both | manage    | report+write   | yes | 0x00..0x7F platform blocks, offered by convention; 0x80..0xFF device's own       |
+  | 0x03 | CONTROL       | kvr    | both | manage    | command+inv    | yes | all 256 keys are the APPLICATION's; the key IS the command, no action byte       |
+  | 0x08 | DISCRIMINATOR | opaque | both | transport | modifier       | no  | no keys; value never interpreted -- it exists to change the frame hash           |
+  | 0x07 | CONTENT       | packed | both | transport | transfer       | yes | no keys: [sub-kind:4][tag:4][id:24] + MANIFEST | RANGES | CHUNKS, positional     |
+  | 0x3F | PARTIAL       | opaque | both | transport | framing        | no  | no keys; framing -- the same kind of thing as the TLV header's MORE bit          |
+  +------+---------------+--------+------+-----------+----------------+-----+----------------------------------------------------------------------------------+
+
+Two columns carry more than they appear to. "dir" reads both for CONFIG and SETTINGS because the same keys are read and written, but for REQUEST and CONTROL because the content differs by direction: inbound a command,
+outbound an inventory of what may be commanded. And "ask" marks the types a REQUEST can name as a subject, which is every one of them but DISCRIMINATOR and PARTIAL, the two that nothing can ever ask for.
+
+NODE-TLVs are simply TLVs and can be carried in frames with variant fields or without them. A simple example may be a sleepy sensor that wakes every 30 minutes to issue readings. Every 12 hours it might want to open its
+receive window, provided it has sufficient battery power remaining, and so would issue a RECEIVE TLV piggybacked onto its sensor readings. Any intermediate (relay) or end (gateway) system can interpret the RECEIVE TLV and
+then send the node any pending downwards frames when and during the RECEIVE's specified window. None of those systems needs to know what the sensor's readings mean, or even how long they are, in order to do so.
+
+To facilitate extensibility there is a principle of "high-bit vendor/application": the high-bit range of every identifier the node protocol defines is not owned by the node protocol. It holds for TLV types, KVR keys,
+REQUEST subjects, config row identifiers, filter indices, variant flavours and trigger numbers alike, and the node protocol reference implementation actively builds in the escape hatches that let those identifiers be owned
+and used by the vendor/application: a vendor's own subject earns the same persisted schedule, the same four triggers, the same rate limiting and paging as a standardised one, for the price of a builder function. A reader
+meeting an identifier in the upper range that it does not know skips it, which is the ignore-what-you-do-not-understand rule again, and is why the two halves of every space never need to negotiate.
+
+
+REFERENCE IMPLEMENTATION
+
+The iotdata protocol itself is delivered with a working, supported and deployed reference implementation: the iotdata library. This is proof of running code that is deployed and operating in environments that depend upon
+it. Its comprehensive build system is proven for, and continuously tested against, a variety of 8-bit to 64-bit platforms using their specific development environments and frameworks. The build can prune out unwanted features
+to achieve the most minimalist footprints, and it intentionally uses no dynamic memory, no hidden mutable state, and it aggressively avoids loading the stack. It ships with thorough build and unit tests. It also ships with
+examples which are not merely built alongside the code: they are the actively deployed, operationally critical components themselves, being the sensor and the gateway. The mesh protocol has a reference implementation in
+the gateway that operates in the field with the relay (available under licensing terms). No specification here is without its running code, nor its running tests, nor an operationally deployed component. These are not
+"dummy examples", but real ones.
+
+The iotdata node protocol is no different. It ships with the iotdata node platform, which is its running code with covering tests. The platform implements the protocol, and provides the additional platform specific
+support services needed to make that happen, such as a serial console interface, diagnostics storage, persistence storage, OTA mechanisms, and radio and related device drivers. At this point, Linux, ESP32 and RP2040 are
+fully supported. The iotdata examples are not just built upon the reference library implementation, but upon the reference platform implementation too. For further assurance, the iotdata testing framework (available under
+licensing terms) provides full lab oriented, multi-device, system tests that exercise the entire node platform in a real over-the-air configuration, which is where a specification meets the physics it has to survive. This
+reference implementation keeps the protocol honest.
+
+
+SPECIFICATION
+
+(ignore, to be completed by me)
+
+version, for sending version
+- a way to send version info, such as hardware, firmware, etc
+variant, for sending variant capabilities
+- send variant capabilities,
+status, for operational status
+- send real-time operational status on connection, compute, systems, etc
+settings, for node speicfic config
+- protocol components settings, e.g. schedular, and each one
+request, for node specific actions
+- for protcol tlv and control actions
+diagnostics, for diagnotics
+- enabling, returning, performing
+config, for app specific config
+- includes optional node provided items, e.g. e22 radio, cart
+control, for app specific control
+- ditto
+content, for content transfer
+- manifests and transfers
+receive, for receive window spec
+discrimator, for frame uniqueness
+
